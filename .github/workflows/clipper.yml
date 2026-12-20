@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "Ссылки через запятую: видео, каналы стримеров"
+        description: "Ссылки через запятую: twitch.tv/videos/... или каналы"
         required: true
   schedule:
     - cron: "0 */6 * * *"
