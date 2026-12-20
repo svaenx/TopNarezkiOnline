@@ -1,43 +1,37 @@
 name: clipper
 
 on:
-  workflow_dispatch:          # ручной запуск: кнопка + поле ссылки на VOD
+  workflow_dispatch:
     inputs:
-      vod_url:
-        description: "Ссылка на VOD стрима (YouTube)"
+      targets:
+        description: "Ссылки через запятую: видео, каналы стримеров"
         required: true
   schedule:
-    - cron: "0 */6 * * *"     # автоматически раз в 6 часов
+    - cron: "0 */6 * * *"
 
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 360    # лимит прогона 6 часов
+    timeout-minutes: 360
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-
       - name: Установка ffmpeg и зависимостей
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           pip install -r requirements.txt
-
       - name: Прогон нарезальщика
         env:
-          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
-          TELEGRAM_CHAT_ID:   ${{ secrets.TELEGRAM_CHAT_ID }}
-          VOD_URL:            ${{ github.event.inputs.vod_url }}
+          TARGETS: ${{ github.event.inputs.targets }}
         run: |
-          if [ -n "$VOD_URL" ]; then
-            python main.py "$VOD_URL"
+          if [ -n "$TARGETS" ]; then
+            python main.py "$TARGETS"
           else
-            python watcher.py    # режим слежки: сам ищет свежие стримы
+            python watcher.py
           fi
-
-      - uses: actions/upload-artifact@v4   # на всякий: клипы сохраняются в артефакты
+      - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: clips
