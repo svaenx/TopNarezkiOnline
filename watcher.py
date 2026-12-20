@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
-"""Слежка по расписанию: проверяет всех стримеров из config.py."""
-import subprocess, json, os
+"""Автослежка по расписанию: каналы Twitch из config.py."""
+import json, os
 from config import STREAMERS
-from main import process_channel
+from main import process_twitch_channel
 
 STATE_FILE = "state.json"
 
@@ -12,18 +12,13 @@ def load_state():
 def save_state(st):
     json.dump(st, open(STATE_FILE, "w"))
 
-def latest_vods(channel_url: str) -> list[str]:
-    r = subprocess.run(
-        ["yt-dlp", "--flat-playlist", "--print", "%(id)s", "--playlist-end", "3",
-         channel_url + "/videos"],
-        capture_output=True, text=True, timeout=120)
-    return ["https://youtu.be/" + i for i in r.stdout.split() if i]
-
 if __name__ == "__main__":
     st = load_state()
     for ch in STREAMERS:
+        if "twitch.tv" not in ch:
+            continue
         try:
-            process_channel(ch)
+            process_twitch_channel(ch)
         except Exception as e:
             print(f"Ошибка по {ch}: {e}")
     save_state(st)

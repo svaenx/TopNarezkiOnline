@@ -1,25 +1,25 @@
 # -*- coding: utf-8 -*-
-"""Получение live-потока и чата стрима через yt-dlp."""
-import subprocess, json, os, glob
+"""Скачивание: аудио дорожки стрима/VOD и URL прямого эфира (Twitch)."""
+import subprocess, os
+from yt import ytdlp, stream_url
 
-def get_live_url(channel_url: str) -> str | None:
-    """Возвращает прямой URL потока (m3u8), если стример сейчас в эфире."""
-    r = subprocess.run(
-        ["yt-dlp", "-g", "--no-playlist", channel_url],
-        capture_output=True, text=True, timeout=120)
-    url = r.stdout.strip().splitlines()
-    return url[0] if url else None
+WORK = "work"
 
-def is_live(channel_url: str) -> bool:
-    return get_live_url(channel_url) is not None
+def download_audio(url: str) -> str:
+    """Качает звук в pcm 16kHz mono -> путь к файлу."""
+    os.makedirs(WORK, exist_ok=True)
+    raw = os.path.join(WORK, "audio.pcm")
+    r = ytdlp(["-f", "ba", "--no-playlist",
+               "-o", os.path.join(WORK, "src.%(ext)s"), url], timeout=5400)
+    src = next((os.path.join(WORK, f) for f in os.listdir(WORK)
+                if f.startswith("src.")), None)
+    if not src:
+        raise RuntimeError("аудио не скачалось: " + r.stderr[-300:])
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", src, "-ac", "1", "-ar", "16000",
+                    "-f", "s16le", "-y", raw], check=True)
+    return raw
 
-def download_chat(vod_url: str, out_dir: str = "work") -> str | None:
-    """Качает replay чата VODа в json. Работает и для закончившихся стримов."""
-    os.makedirs(out_dir, exist_ok=True)
-    subprocess.run([
-        "yt-dlp", "--skip-download", "--write-subs",
-        "--sub-langs", "live_chat", "--no-playlist",
-        "-o", os.path.join(out_dir, "chat"), vod_url],
-        capture_output=True, text=True, timeout=600)
-    files = glob.glob(os.path.join(out_dir, "chat.*.live_chat.json"))
-    return files[0] if files else None
+def live_url(channel_url: str) -> str | None:
+    """URL потока, если канал сейчас в эфире."""
+    return stream_url(channel_url)
