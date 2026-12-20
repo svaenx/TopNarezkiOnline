@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Скачивание: аудио дорожки стрима/VOD и URL прямого эфира (Twitch)."""
+"""Скачивание: аудио дорожки, URL эфира, список стримов канала."""
 import subprocess, os
 from yt import ytdlp, stream_url
 
@@ -23,3 +23,11 @@ def download_audio(url: str) -> str:
 def live_url(channel_url: str) -> str | None:
     """URL потока, если канал сейчас в эфире."""
     return stream_url(channel_url)
+
+def latest_twitch_vods(channel_url: str, count: int = 3) -> list[str]:
+    """Последние VODы канала через yt-dlp (надёжнее ручных запросов)."""
+    r = ytdlp(["--flat-playlist", "--print", "%(id)s",
+               "--playlist-end", str(count), channel_url + "/videos"],
+              timeout=120)
+    return [f"https://www.twitch.tv/videos/{i}"
+            for i in r.stdout.split() if i.isdigit()]

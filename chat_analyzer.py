@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
-"""Twitch GQL: чат VODа, всплески активности, список стримов канала."""
-import re, time, requests, collections
+"""Twitch GQL: чат VODа, всплески активности. Список стримов — в downloader.py."""
+import re, time, requests, collections, secrets as _secrets
 from config import TRIGGER_WORDS
 
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
@@ -9,15 +9,10 @@ Q_COMMENTS = """query Comments($videoID: ID!, $cursor: String) {
   video(id: $videoID) { comments(first: 100, after: $cursor) {
     edges { node { contentOffsetSeconds comment { fragments { text } } } cursor }
     pageInfo { hasNextPage } } } }"""
-Q_VIDEOS = """query Videos($login: String!, $cursor: String) {
-  user(login: $login) { videos(first: 5, type: ARCHIVE, sort: TIME, after: $cursor) {
-    edges { node { id title lengthSeconds } }
-    pageInfo { hasNextPage } } } }"""
 
-def _post(query: str, variables: dict) -> dict:
-    r = requests.post(GQL_URL, json={"query": query, "variables": variables},
-                      headers={"Client-ID": CLIENT_ID}, timeout=30)
-    return r.json()
+def _headers() -> dict:
+    return {"Client-ID": CLIENT_ID,
+            "Device-ID": _secrets.token_hex(16)}
 
 def vod_id(url: str) -> str | None:
     m = re.search(r"twitch\.tv/videos/(\d+)", url)
@@ -33,10 +28,14 @@ def fetch_messages(vod: str) -> list[dict]:
     """Все сообщения чата VODа: [{t (сек), text}]."""
     out, cursor = [], None
     for _ in range(5000):
-        j = _post(Q_COMMENTS, {"videoID": vod, "cursor": cursor})
+        r = requests.post(GQL_URL,
+            json={"query": Q_COMMENTS,
+                  "variables": {"videoID": vod, "cursor": cursor}},
+            headers=_headers(), timeout=30)
+        j = r.json()
         vid = (j.get("data") or {}).get("video")
         if not vid:
-            raise RuntimeError("Twitch GQL: " + str(j)[:200])
+            raise RuntimeError("Twitch GQL ответ: " + str(j)[:400])
         edges = vid["comments"]["edges"]
         if not edges:
             break
@@ -52,16 +51,7 @@ def fetch_messages(vod: str) -> list[dict]:
         time.sleep(0.15)
     return out
 
-def channel_vods(login: str) -> list[dict]:
-    """Прошедшие трансляции канала: [{id, title, length}]."""
-    j = _post(Q_VIDEOS, {"login": login, "cursor": None})
-    vids = (((j.get("data") or {}).get("user") or {}).get("videos") or {})
-    return [{"id": e["node"]["id"], "title": e["node"]["title"],
-             "length": e["node"]["lengthSeconds"]}
-            for e in vids.get("edges", [])]
-
 def _is_caps(msg: str) -> bool:
-    """Сообщение ЗАГЛАВНЫМИ без причины = ор в чате."""
     letters = [c for c in msg if c.isalpha()]
     return len(letters) >= 4 and all(c.isupper() for c in letters)
 

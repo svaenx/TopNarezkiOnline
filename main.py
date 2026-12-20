@@ -1,9 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Нарезальщик Twitch: VOD (звук + чат) и live-хвосты. Без Telegram."""
+"""Нарезальщик Twitch: VOD (звук + чат) и live-хвосты."""
 import sys
 from audio_analyzer import (volume_curve, find_volume_spikes, transcribe_words,
                             profanity_hits, score_moments, pick_clips)
-from downloader import download_audio, live_url
+from downloader import download_audio, live_url, latest_twitch_vods
 from cutter import cut_clips
 
 def is_twitch(url: str) -> bool:
@@ -45,19 +45,19 @@ def process_twitch_vod(url: str):
 
 def process_twitch_channel(url: str):
     from live import process_live
-    from chat_analyzer import channel_login, channel_vods
+    from chat_analyzer import channel_login
     login = channel_login(url)
     print(f"=== Twitch-канал: {login} ===")
     if live_url(url):
         print("В эфире! Live-режим.")
         process_live(url)
-    elif login:
-        vods = channel_vods(login)
+    else:
+        vods = latest_twitch_vods(url)
+        print(f"Найдено стримов: {len(vods)}")
         if vods:
-            print(f"Последний стрим: {vods[0]['title']} ({vods[0]['length']//3600}ч)")
-            process_twitch_vod(f"https://www.twitch.tv/videos/{vods[0]['id']}")
+            process_twitch_vod(vods[0])
         else:
-            print("У канала нет записей стримов")
+            print("Стримы не найдены (может, саб-онли или их правда нет)")
 
 def run_pipeline(targets: str):
     for t in targets.replace(",", " ").split():
