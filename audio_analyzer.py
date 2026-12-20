@@ -26,9 +26,29 @@ def find_volume_spikes(rms: np.ndarray, factor: float = 2.2, min_rms: float = 0.
             i += 1
     return spikes
 
+MODEL_FILES = ["config.json", "generation_config.json", "model.bin",
+               "tokenizer.json", "vocabulary.txt"]
+
+def ensure_model(model_size: str = "base") -> str:
+    """Качает модель whisper напрямую (обход багов huggingface_hub)."""
+    import requests
+    d = os.path.join(WORK, f"whisper-{model_size}")
+    if os.path.exists(os.path.join(d, "model.bin")):
+        return d
+    os.makedirs(d, exist_ok=True)
+    base = f"https://huggingface.co/Systran/faster-whisper-{model_size}/resolve/main"
+    for f in MODEL_FILES:
+        r = requests.get(f"{base}/{f}", stream=True, timeout=300)
+        r.raise_for_status()
+        with open(os.path.join(d, f), "wb") as fh:
+            for chunk in r.iter_content(1 << 20):
+                fh.write(chunk)
+        print(f"модель: {f} скачан")
+    return d
+
 def transcribe_words(pcm_path: str, model_size: str = "base") -> list[dict]:
     from faster_whisper import WhisperModel
-    model = WhisperModel(model_size, device="cpu", compute_type="int8")
+    model = WhisperModel(ensure_model(model_size), device="cpu", compute_type="int8")
     wav = os.path.join(WORK, "audio.wav")
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-f", "s16le", "-ar", "16000", "-ac", "1",
