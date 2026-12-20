@@ -1,10 +1,10 @@
 # -*- coding: utf-8 -*-
-"""Слежка: проверяет стримеров из config.py, обрабатывает свежие стримы."""
-import subprocess, json, os, sys
+"""Слежка по расписанию: проверяет всех стримеров из config.py."""
+import subprocess, json, os
 from config import STREAMERS
-from main import run_pipeline
+from main import process_channel
 
-STATE_FILE = "state.json"  # запоминаем, какие стримы уже обработаны
+STATE_FILE = "state.json"
 
 def load_state():
     return json.load(open(STATE_FILE)) if os.path.exists(STATE_FILE) else {"done": []}
@@ -13,7 +13,6 @@ def save_state(st):
     json.dump(st, open(STATE_FILE, "w"))
 
 def latest_vods(channel_url: str) -> list[str]:
-    """Последние видео канала (yt-dlp flat playlist)."""
     r = subprocess.run(
         ["yt-dlp", "--flat-playlist", "--print", "%(id)s", "--playlist-end", "3",
          channel_url + "/videos"],
@@ -22,17 +21,10 @@ def latest_vods(channel_url: str) -> list[str]:
 
 if __name__ == "__main__":
     st = load_state()
-    new = 0
     for ch in STREAMERS:
-        for vod in latest_vods(ch):
-            if vod in st["done"]:
-                continue
-            print("Новый стрим:", vod)
-            try:
-                run_pipeline(vod)
-            except Exception as e:
-                print("Ошибка обработки:", e)
-            st["done"].append(vod)
-            new += 1
-            save_state(st)   # сохраняем прогресс даже при падении
-    print(f"Обработано новых стримов: {new}")
+        try:
+            process_channel(ch)
+        except Exception as e:
+            print(f"Ошибка по {ch}: {e}")
+    save_state(st)
+    print("Слежка завершена")
