@@ -46,7 +46,7 @@ jobs:
             git config user.email "actions@github.com"
             git add state.json clips.json 2>/dev/null || true
             if ! git diff --cached --quiet; then
-              git pull --rebase origin main || true
+              git pull --rebase origin main || (git rebase --abort 2>/dev/null; git pull --no-rebase -X ours origin main || true)
               git commit -m "state: обработанные VODы + клипы на сайте" || true
               git push || true
             fi
