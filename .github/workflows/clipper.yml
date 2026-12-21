@@ -55,3 +55,4 @@ jobs:
           name: clips
           path: clips/
           retention-days: 3
+          if-no-files-found: ignore
