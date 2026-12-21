@@ -23,7 +23,7 @@ Q_STREAM = """query StreamMeta($login: String!) {
   user(login: $login) { stream { viewers title } } }"""
 
 Q_VOD = """query VodMeta($videoID: ID!) {
-  video(id: $videoID) { title lengthSeconds channel { login } } }"""
+  video(id: $videoID) { title lengthSeconds owner { login } } }"""
 
 def _headers() -> dict:
     return {"Client-ID": CLIENT_ID,
@@ -101,7 +101,7 @@ def vod_meta(vod: str) -> dict | None:
         v = ((r.json().get("data") or {}).get("video") or {})
         if not v:
             return None
-        return {"login": (((v.get("channel") or {}).get("login")) or "").lower(),
+        return {"login": (((v.get("owner") or {}).get("login")) or "").lower(),
                 "title": str(v.get("title") or ""),
                 "duration": float(v.get("lengthSeconds") or 0)}
     except Exception:
