@@ -1,0 +1,7 @@
+work/
+clips/
+__pycache__/
+*.pcm
+*.pyc
+state.json
+cookies.txt

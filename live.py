@@ -35,4 +35,11 @@ def process_live(channel_url: str) -> list[str]:
     hits = profanity_hits(words)
     clips = pick_clips(score_moments(spikes, hits))
     print(f"Live: моментов найдено: {len(clips)}")
-    return cut_file_clips(path, clips)
+    paths = cut_file_clips(path, clips)
+    try:
+        from main import add_subtitles, send_clips
+        add_subtitles(paths, words, clips)
+        send_clips(paths)
+    except Exception as e:
+        print(f"Постобработка live: {e}")
+    return paths

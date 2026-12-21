@@ -35,6 +35,20 @@ CLIP_AFTER_SEC = 40
 MIN_CLIP_GAP_SEC = 60
 MAX_CLIPS_PER_STREAM = 10
 
+# Не резать стримеров, у которых сейчас в эфире меньше этого онлайна.
+# Проверяется в live-режиме; для VODов (стрим уже прошёл) фильтр не применить.
+MIN_VIEWERS = 5000
+
+# Субтитры (subtitle_FIXED.py): караоке по словам, белый текст с жёлтой заливкой.
+SUBTITLES = True
+SUBS_STYLE = "tiktok"     # tiktok (караоке) / peakcut / classic
+SUBS_FONTSIZE = 64        # размер шрифта на канвасе 1080x1920
+SUBS_CENSOR = True        # маскировать маты звёздочками — безопаснее для TikTok
+
+# Telegram: готовые клипы приходят прямо в чат (нужны GitHub-секреты
+# TELEGRAM_BOT_TOKEN и TELEGRAM_CHAT_ID, иначе просто пропускается).
+TELEGRAM_SEND = True
+
 PROFANITY = [
     "блядь", "блять", "бля", "пиздец", "пизда", "пизд", "ебать", "ебан",
     "ебал", "ебло", "нахуй", "нахуя", "хуй", "хуя", "хуйня", "сука",

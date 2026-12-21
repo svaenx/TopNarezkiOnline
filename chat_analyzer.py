@@ -1,14 +1,23 @@
 # -*- coding: utf-8 -*-
-"""Twitch GQL: чат VODа, всплески активности. Список стримов — в downloader.py."""
+"""Twitch GQL: чат VODа, всплески активности, зрители в эфире.
+
+Хайп-детектор: сообщения VODа пересказываются через HypeDetector (hype_detector_v3.py)
+— с фильтром ботов, лимитом спама от одного юзера и рейд-гардом. Пауза в чате
+порождает IdleEvent — «конец момента», он продлевает хвост клипа, чтобы нарезка
+получалась законченной (начало = 30 с до пика, конец = до затихания чата).
+"""
 import re, time, requests, collections, secrets as _secrets
-from config import TRIGGER_WORDS
+from config import TRIGGER_WORDS, MIN_VIEWERS
 
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 GQL_URL = "https://gql.twitch.tv/gql"
 Q_COMMENTS = """query Comments($videoID: ID!, $cursor: String) {
   video(id: $videoID) { comments(first: 100, after: $cursor) {
-    edges { node { contentOffsetSeconds comment { fragments { text } } } cursor }
-    pageInfo { hasNextPage } } } }"""
+    edges { node { contentOffsetSeconds comment { commenter { login } fragments { text } } cursor }
+    pageInfo { hasNextPage } } } } }"""
+
+Q_VIEWERS = """query StreamMeta($login: String!) {
+  user(login: $login) { stream { viewers } } }"""
 
 def _headers() -> dict:
     return {"Client-ID": CLIENT_ID,
@@ -25,7 +34,7 @@ def channel_login(url: str) -> str | None:
     return None
 
 def fetch_messages(vod: str) -> list[dict]:
-    """Все сообщения чата VODа: [{t (сек), text}]."""
+    """Все сообщения чата VODа: [{t (сек), user, text}]."""
     out, cursor = [], None
     for _ in range(5000):
         r = requests.post(GQL_URL,
@@ -44,6 +53,7 @@ def fetch_messages(vod: str) -> list[dict]:
             text = "".join(fr["text"] for fr in n["comment"]["fragments"])
             if text.strip():
                 out.append({"t": int(n["contentOffsetSeconds"]),
+                            "user": ((n["comment"].get("commenter") or {}).get("login") or "anon").lower(),
                             "text": text.lower()})
         cursor = edges[-1]["cursor"]
         if not vid["comments"]["pageInfo"]["hasNextPage"]:
@@ -51,13 +61,65 @@ def fetch_messages(vod: str) -> list[dict]:
         time.sleep(0.15)
     return out
 
+def stream_viewers(login: str) -> int | None:
+    """Сколько зрителей сейчас у канала (None — не в эфире/ошибка)."""
+    try:
+        r = requests.post(GQL_URL,
+            json={"query": Q_VIEWERS, "variables": {"login": login}},
+            headers=_headers(), timeout=15)
+        st = ((r.json().get("data") or {}).get("user") or {}).get("stream")
+        return int(st["viewers"]) if st else None
+    except Exception:
+        return None
+
+def is_too_small(login: str) -> bool:
+    """True, если канал в эфире, но онлайна меньше MIN_VIEWERS (не резать мелкие)."""
+    v = stream_viewers(login)
+    return v is not None and v < MIN_VIEWERS
+
 def _is_caps(msg: str) -> bool:
     letters = [c for c in msg if c.isalpha()]
     return len(letters) >= 4 and all(c.isupper() for c in letters)
 
+def find_hype_spikes(events: list[dict], cooldown: float = 180.0) -> tuple[list, list]:
+    """Пересказ чата через HypeDetector.
+
+    Возвращает (spikes, ends):
+      spikes: [{"t": сек пика, "weight": score, "top": [тексты]}]
+      ends:   [сек] — концы моментов (чат затих после хайпа).
+    """
+    from hype_detector_v3 import HypeDetector
+    if not events:
+        return [], []
+    det = HypeDetector({"keywords": {w.lower(): 1.0 for w in TRIGGER_WORDS}},
+                       channel="vod-replay", window=10.0,
+                       base_cooldown=cooldown, max_per_hour=12,
+                       keep=15 * 60.0)
+    spikes, ends = [], []
+    last_t = 0.0
+    for m in sorted(events, key=lambda x: x["t"]):
+        last_t = float(m["t"])
+        # просьба «КЛИП» — классический сигнал момента, даём большой вес
+        w = 2.6 if ("клип" in m["text"] or "clip" in m["text"]) else 1.0
+        ev = det.feed(type("M", (), {"ts": last_t, "user": m.get("user", "anon"),
+                                     "text": m["text"], "weight": w})())
+        if ev is None:
+            continue
+        if getattr(ev, "idle", False):
+            end_ts = float(getattr(ev, "end_ts", 0) or ev.ts)
+            if end_ts > 0:
+                ends.append(end_ts)
+        else:
+            spikes.append({"t": float(ev.ts), "weight": float(ev.score),
+                           "top": [x.text for x in (ev.top_messages or [])]})
+    fin = det.check_idle(last_t + 13 * 60)
+    if fin is not None:
+        ends.append(float(getattr(fin, "end_ts", 0) or fin.ts))
+    return spikes, ends
+
 def find_chat_spikes(events: list[dict], window: int = 10,
                      factor: float = 3.0, min_count: int = 5) -> list[dict]:
-    """Всплески чата: поток сообщений + триггеры + капс = вес момента."""
+    """Фоллбек: простой подсчёт сообщений + триггеры + капс."""
     if not events:
         return []
     counts = collections.Counter(e["t"] // window for e in events)

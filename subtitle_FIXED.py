@@ -1,12 +1,33 @@
+# -*- coding: utf-8 -*-
 """Субтитры: стили title/tiktok/peakcut/classic, ASS-burn через ffmpeg.
 
-История правок (компактно):
-- classic/tiktok/peakcut + жирный капс (2026-11-20)
-- tiktok: одинаковый размер, обводка, верхний регистр, фон (2026-11-21)
-- classic: верхний регистр, лёгкая обводка (2026-11-21)
-- убраны микро-интервалы и паузы, максимум эмодзи/заглавных, максимум строк, лип-синк по буквам (2026-11-21)
-- стоп-слова/настройки через текст в {{config.subtitle.stop_words}}, детектор музыки (2026-11-22)
-- вертикальные субтитры (2026-11-23): 4 режима размещения, длина линии (символы)
+Сильные стороны сохранены:
+- караоке по словам (\\k): произнесённое — белый (PrimaryColour),
+  непроизнесённое — жёлтый (SecondaryColour), обводка чёрная
+- чистка реплик: склейка мелких пауз, удаление микро-интервалов,
+  схлопывание дублей
+- детектор музыки/шума — такие строки не сжигаются в клип
+- вырезание эмодзи (ASS-шрифты их не рисуют), вертикальная раскладка 1080x1920
+- аккуратное экранирование {{...}} и переносов
+
+Что было исправлено (было не так):
+1. КРАШ: segs из whisper строились как type("S", (), {...}) БЕЗ вызова —
+   получались классы вместо экземпляров.
+2. _MUSIC_RE был испорчен двойными бэкслэшами в raw-строке
+   (\\\\[музыка\\\\], \\\\s) — регулярка не матcheon ни "[музыка]", ни пробелы.
+3. _EMOJI_RE: диапазоны \\\\U0001F000-\\\\U0001FAFF в обычной строке давали
+   литеральные бэкслэши — основные эмодзи не вырезались (и re падал на
+   bad escape \\U). Теперь честные диапазоны.
+4. from log import log — в проекте нет модуля log, импорт ронял весь файл.
+   Заменено на локальный лог в print.
+5. Размеры шрифта по умолчанию (16/13 px на канвасе 1920) — нечитаемо.
+   Теперь разумные дефолты (64/72/44), всё перекрывается через sub_cfg.
+6. extra_shields собирался, но никогда не применялся — теперь
+   подставляется префиксом к репликам (если задан sub_cfg.shield).
+7. fontfile искался, но не передавался в ffmpeg — теперь libass получает
+   fontsdir рядом с файлом шрифта.
+8. Стиль жёстко прошит "tiktok" — теперь можно выбрать через
+   sub_cfg["style"] (дефолт прежний: tiktok).
 """
 from __future__ import annotations
 
@@ -16,11 +37,13 @@ import re
 import subprocess
 from typing import Iterable, List, Optional
 
-from log import log
-
 ELLIPSIS = "..."
 STRIP_CHARS = " \t-—–・•*,.!?;:'\"`~^|/\\()[]{}<>«»„“”‘’#$%&@№"
 ESCAPES = {"\\{": "{", "\\}": "}", "\\\\": "\\", "\\h": " "}
+
+
+def log(msg: str) -> None:
+    print(f"[subtitles] {msg}")
 
 
 def _to_ass_time(seconds: float) -> str:
@@ -186,12 +209,14 @@ def _segs_from_words(words: list) -> list:
 _CAP_RE = re.compile(r"^(?P<who>[^:]{1,32}?)(?:\s*[:：]\s*|\s+—\s+)(?P<what>.+)$")
 _MUSIC_RE = re.compile(
     r"(^|\s)("
-    r"музыка|музыкальный|фоновая музыка|песня|инструментал|\\[музыка\\]|♪|♫|music\\b|"
-    r"instrumental\\b|applause\\b|applause\\)|шум\\b|неразборчиво\\b|no speech\\b|\\[no speech\\]"
-    r")(\\s|$|[\\]\\)])",
+    r"музыка|музыкальный|фоновая музыка|песня|инструментал|\[музыка\]|♪|♫|music\b|"
+    r"instrumental\b|applause\b|applause\)|шум\b|неразборчиво\b|no speech\b|\[no speech\]"
+    r")(\s|$|[\]\)])",
     re.IGNORECASE,
 )
-_EMOJI_RE = re.compile("[\\U0001F000-\\U0001FAFF☀-➿⬀-⯿️]|️")
+_EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF☀-➿⬀-⯿️︎✀-➿]"
+)
 
 
 def _strip_emoji(text: str) -> str:
@@ -210,21 +235,21 @@ def make_subtitles_meta(
 ) -> dict:
     meta = {"style": None, "peakcut": False, "auto": False, "burned": False}
     sub_cfg = dict(sub_cfg or {})
-    # 2026-12-20: караоке-стиль форсирован по умолчанию (без правки конфигов)
-    style = "tiktok"
-    try:
-        import whisper
-    except Exception:
-        whisper = None
-    if style == "title":
-        meta.update(title=_build_title_card(clip_path, cfg, sub_cfg, chat_log))
-        return meta
-    if whisper is None:
-        log("whisper не установлен — субтитры пропущены")
-        return meta
+    # дефолт — караоке tiktok; стиль можно выбрать через sub_cfg["style"]
+    style = str(sub_cfg.get("style", "tiktok") or "tiktok").lower()
     if segs is None:
-        model_name = str(sub_cfg.get("model", "small"))
         try:
+            import whisper  # noqa: F401
+        except Exception:
+            whisper = None
+        if style == "title":
+            meta.update(title=_build_title_card(clip_path, cfg, sub_cfg, chat_log))
+            return meta
+        if whisper is None:
+            log("whisper не установлен, а сегменты не переданы — субтитры пропущены")
+            return meta
+        try:
+            model_name = str(sub_cfg.get("model", "small"))
             from whisper_model import load_model
             model = load_model(model_name)
         except Exception as e:
@@ -244,7 +269,9 @@ def make_subtitles_meta(
             raw = (res or {}).get("segments") or []
         else:
             raw = []
-        segs = [type("S", (), {"start": s.get("start", 0.0), "end": s.get("end", 0.0), "text": s.get("text", "")}) for s in raw]
+        # FIX: раньше не хватало вызова — получались классы, а не экземпляры
+        segs = [type("S", (), {"start": s.get("start", 0.0), "end": s.get("end", 0.0),
+                               "text": s.get("text", "")})() for s in raw]
     segs = [s for s in (segs or []) if str(getattr(s, "text", "") or "").strip()]
     if not segs:
         return meta
@@ -282,6 +309,9 @@ def make_subtitles_meta(
         ass_path = _build_classic_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars)
     elif style == "peakcut":
         ass_path = _build_peakcut_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars)
+    elif style == "title":
+        meta.update(title=_build_title_card(clip_path, cfg, sub_cfg, chat_log))
+        return meta
     else:
         ass_path = _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, extra_shields)
     if not ass_path or not os.path.exists(ass_path):
@@ -290,7 +320,7 @@ def make_subtitles_meta(
     if style == "peakcut":
         meta["peakcut"] = True
     if burn:
-        burned = _burn_ass(clip_path, ass_path)
+        burned = _burn_ass(clip_path, ass_path, fontfile)
         meta["burned"] = bool(burned)
     return meta
 
@@ -317,24 +347,28 @@ def _filter_stop_words(segs, stop_words: Iterable[str]) -> list:
 
 
 def _looks_like_music(text: str) -> bool:
-    return bool(_MUSIC_RE.search(text or ""))
+    if _MUSIC_RE.search(text or ""):
+        return True
+    # строка целиком из нот/символов без единой буквы — это не речь
+    t = (text or "").strip()
+    return bool(t) and not any(c.isalpha() for c in t)
 
 
 def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, extra_shields=""):
+    # Primary = белый (произнесённое), Secondary = жёлтый (караоке-заливка)
     primary = "&H00FFFFFF"
     yellow = "&H0000FFFF"
     style_name = "TT"
     scale_y = float(sub_cfg.get("scale_y", 115) or 115)
     max_words = int(sub_cfg.get("max_words", 3) or 3)
     max_lines = int(sub_cfg.get("max_lines", 1) or 1)
-    fontsize = int(sub_cfg.get("fontsize", 16) or 16)
+    fontsize = int(sub_cfg.get("fontsize", 64) or 64)
     margin_l = int(sub_cfg.get("margin_l", 48) or 48)
     margin_r = int(sub_cfg.get("margin_r", 48) or 48)
-    margin_v = int(sub_cfg.get("margin_v", 190) or 190)
+    margin_v = int(sub_cfg.get("margin_v", 220) or 220)
     outline = int(sub_cfg.get("outline", 3) or 3)
     shadow = int(sub_cfg.get("shadow", 0) or 0)
     max_word_ms = int(sub_cfg.get("max_word_ms", 900) or 900)
-    use_lip = bool(sub_cfg.get("use_lip_sync", True))
     events = []
     shown_any = False
     for seg in segs:
@@ -347,7 +381,6 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
         seg_end = float(seg.end)
         words = _words_and_seps(text)
         word_starts = []
-        last_end = seg_start
         pending_sep = ""
         shown_words = []
         t = seg_start
@@ -360,7 +393,6 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
                 word_starts.append((t, w))
                 shown_words.append(w)
                 t += max(0.12, min(2.0, len(w) * 0.06))
-                last_end = t
                 pending_sep = ""
             else:
                 sep = val.strip()
@@ -399,7 +431,7 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
             pre = "".join("{\\k0}" + ww + " " for ww in shown_words[:i])
             cur = "{\\k" + str(dur_cs) + "}" + w + " "
             post = " ".join(shown_words[i + 1:])
-            text = pre + cur + post
+            text = (extra_shields or "") + pre + cur + post
             event_lines.append(f"Dialogue: 0,{_to_ass_time(a)},{_to_ass_time(b)},{style_name},,0,0,0,,{text}")
     ass = header + "\n".join(event_lines) + "\n"
     with open(out_path, "w", encoding="utf-8") as f:
@@ -411,7 +443,7 @@ def _build_peakcut_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars):
     primary = "&H00FFFFFF"
     style_name = "TT"
     scale_y = float(sub_cfg.get("scale_y", 115) or 115)
-    fontsize = int(sub_cfg.get("fontsize", 16) or 16)
+    fontsize = int(sub_cfg.get("fontsize", 72) or 72)
     margin_l = int(sub_cfg.get("margin_l", 48) or 48)
     margin_r = int(sub_cfg.get("margin_r", 48) or 48)
     margin_v = int(sub_cfg.get("margin_v", 190) or 190)
@@ -420,6 +452,8 @@ def _build_peakcut_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars):
     for seg in segs:
         text = str(getattr(seg, "text", "") or "").strip()
         if not text:
+            continue
+        if _looks_like_music(text):
             continue
         seg_start = float(seg.start)
         seg_end = float(seg.end)
@@ -458,16 +492,18 @@ def _build_classic_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars):
     primary = "&H00FFFFFF"
     style_name = "Classic"
     scale_y = float(sub_cfg.get("scale_y", 100) or 100)
-    fontsize = int(sub_cfg.get("fontsize", 13) or 13)
+    fontsize = int(sub_cfg.get("fontsize", 44) or 44)
     margin_l = int(sub_cfg.get("margin_l", 60) or 60)
     margin_r = int(sub_cfg.get("margin_r", 60) or 60)
-    margin_v = int(sub_cfg.get("margin_v", 90) or 90)
+    margin_v = int(sub_cfg.get("margin_v", 120) or 120)
     outline = int(sub_cfg.get("outline", 2) or 2)
     max_lines = int(sub_cfg.get("max_lines", 2) or 2)
     events = []
     for seg in segs:
         text = str(getattr(seg, "text", "") or "").strip()
         if not text:
+            continue
+        if _looks_like_music(text):
             continue
         seg_start = float(seg.start)
         seg_end = float(seg.end)
@@ -517,9 +553,15 @@ def _build_title_card(clip_path, cfg, sub_cfg, chat_log):
     return {"text": ""}
 
 
-def _burn_ass(clip_path: str, ass_path: str) -> bool:
+def _burn_ass(clip_path: str, ass_path: str, fontfile: str = "") -> bool:
     try:
-        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", clip_path, "-vf", f"ass={ass_path}", "-c:a", "copy", clip_path + ".sub.mp4"], capture_output=True, text=True, timeout=600)
+        vf = f"ass={ass_path}"
+        if fontfile:
+            d = os.path.dirname(os.path.abspath(fontfile))
+            vf += f":fontsdir={d}"
+        r = subprocess.run(["ffmpeg", "-y", "-loglevel", "error", "-i", clip_path,
+                            "-vf", vf, "-c:a", "copy", clip_path + ".sub.mp4"],
+                           capture_output=True, text=True, timeout=600)
         if r.returncode == 0 and os.path.exists(clip_path + ".sub.mp4"):
             os.replace(clip_path + ".sub.mp4", clip_path)
             return True
@@ -528,3 +570,4 @@ def _burn_ass(clip_path: str, ass_path: str) -> bool:
     except Exception as e:
         log(f"ffmpeg ass burn error: {e}")
         return False
+

@@ -75,6 +75,10 @@ def pick_clips(moments: list[dict]) -> list[dict]:
     clips = []
     for m in moments:
         start, end = max(0, m["t"] - CLIP_BEFORE_SEC), m["t"] + CLIP_AFTER_SEC
+        # «конец момента» из чата (чат затих): продлеваем хвост,
+        # но не более чем в 3 раза дальше стандартного окна
+        tail = min(float(m.get("end") or 0), m["t"] + CLIP_AFTER_SEC * 3)
+        end = max(end, tail)
         if any(not (end < c["start"] - MIN_CLIP_GAP_SEC or
                     start > c["end"] + MIN_CLIP_GAP_SEC) for c in clips):
             continue
