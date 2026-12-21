@@ -1,0 +1,302 @@
+# -*- coding: utf-8 -*-
+"""Публикация готовых клипов: GitHub Releases + clips.json + ntfy.
+
+Что делает publish_clips():
+1. Для каждого клипа: превью (ffmpeg), размер, подпись из распознанной речи.
+2. Заливает mp4 в Release с тегом "auto" (создаёт при первом запуске).
+3. Дописывает карточки в clips.json (новые сверху), старые подрезает.
+4. Обновляет meta.channels (кто в эфире, зрители, название стрима) по GQL.
+5. Пушит последний клип в ntfy (телефон получает уведомление с видео).
+6. Удаляет самые старые ассеты Release, чтобы репозиторий не разрастался.
+
+Всё максимально устойчиво: любая сетевая ошибка не ломает нарезку — клипы
+всё равно остаются в артефактах workflow, а попытка повторится в следующий раз.
+"""
+import base64
+import json
+import os
+import re
+import subprocess
+import time
+
+import requests
+
+from config import NTFY_SEND, NTFY_TOPIC, SITE_PUBLISH, MAX_CLIPS_PER_STREAM, TRIGGER_WORDS
+
+REPO = os.environ.get("GITHUB_REPOSITORY", "svaenx/TopNarezkiOnline")
+TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
+API = "https://api.github.com"
+RELEASE_TAG = "auto"
+KEEP_ASSETS = 60          # сколько последних клипов хранить в Release
+KEEP_IN_JSON = 40         # сколько карточек держать в clips.json
+NTFY_MAX_BYTES = 14 * 1024 * 1024   # безопасный размер вложения ntfy
+
+def _h(extra: dict | None = None) -> dict:
+    h = {"Accept": "application/vnd.github+json"}
+    if TOKEN:
+        h["Authorization"] = f"Bearer {TOKEN}"
+    return dict(h or {}, **(extra or {}))
+
+# ---------- превью и подпись ----------
+
+def _real_duration(path: str) -> float:
+    try:
+        r = subprocess.run(["ffprobe", "-v", "error", "-show_entries",
+                            "format=duration", "-of", "default=nw=1:nk=1", path],
+                           capture_output=True, text=True, timeout=30)
+        return float(r.stdout.strip())
+    except Exception:
+        return 0.0
+
+def make_thumb(path: str, duration: float) -> str:
+    """Кадр из середины клипа -> data:image/jpeg;base64,... (для карточки)."""
+    try:
+        real = _real_duration(path)
+        at = max(0.5, min(float(duration) * 0.4, real * 0.9)) if real > 0 else 0.5
+        out = path + ".thumb.jpg"
+        cmd = ["ffmpeg", "-hide_banner", "-loglevel", "error",
+               "-ss", f"{at:.2f}", "-i", path, "-frames:v", "1",
+               "-vf", "scale=270:-2,format=yuvj420p", "-q:v", "7", "-y", out]
+        subprocess.run(cmd, check=True, timeout=60)
+        if not os.path.exists(out) or os.path.getsize(out) < 500:
+            subprocess.run(cmd[0:2] + cmd[7:], check=True, timeout=60)
+        b = open(out, "rb").read()
+        os.remove(out)
+        return "data:image/jpeg;base64," + base64.b64encode(b).decode()
+    except Exception as e:
+        print(f"thumb {path}: {e}")
+        return ""
+
+def make_caption(cues_texts: list, display: str) -> str:
+    """Первая осмысленная реплика клипа + ссылка на канал."""
+    for t in cues_texts:
+        t = (t or "").strip()
+        if len(t) >= 12:
+            return f"«{t[:110]}» — {display}"
+    return f"Нарезка момента — {display}"
+
+def _clean(word: str) -> str:
+    return str(word).strip().strip(",.!?;:\"'«»").lower()
+
+def cues_texts_from_words(words: list, w0: float, w1: float, limit: int = 4) -> list:
+    """Грубые реплики клипа (по 3-5 слов) — для подписи карточки."""
+    seq = [ _clean(w["word"]) for w in words
+            if float(w["t1"]) >= w0 and float(w["t0"]) <= w1 and _clean(w["word"]) ]
+    out, cur = [], []
+    for wd in seq:
+        cur.append(wd)
+        if len(cur) >= 4 or wd.endswith(("!", "?")):
+            out.append(" ".join(cur)); cur = []
+        if len(out) >= limit:
+            break
+    if cur and len(out) < limit:
+        out.append(" ".join(cur))
+    return out
+
+# ---------- GitHub Release ----------
+
+def get_or_create_release() -> dict | None:
+    try:
+        r = requests.get(f"{API}/repos/{REPO}/releases/tags/{RELEASE_TAG}", headers=_h(), timeout=30)
+        if r.status_code == 200:
+            return r.json()
+        if r.status_code != 404:
+            print(f"release GET: HTTP {r.status_code}")
+            return None
+        r = requests.post(f"{API}/repos/{REPO}/releases", headers=_h(timeout=30),
+            json={"tag_name": RELEASE_TAG, "name": "Готовые клипы",
+                  "body": "Автоматические нарезки. Свежие сверху на сайте.",
+                  "draft": False, "prerelease": False})
+        if r.status_code in (201, 200):
+            return r.json()
+        print(f"release POST: HTTP {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"release: {e}")
+    return None
+
+def upload_asset(release: dict, path: str, name: str) -> str | None:
+    """Заливает файл в Release, возвращает ссылку для скачивания."""
+    try:
+        url = release["upload_url"].split("{")[0] + f"?name={name}"
+        r = requests.post(url, headers=_h({"Content-Type": "video/mp4"}, timeout=1800),
+                          data=open(path, "rb").read(), timeout=1800)
+        if r.status_code == 201:
+            return r.json().get("browser_download_url")
+        # ассет уже есть (повторный прогон) — просто отдаём ссылку
+        if r.status_code == 422:
+            return f"https://github.com/{REPO}/releases/download/{RELEASE_TAG}/{name}"
+        print(f"upload {name}: HTTP {r.status_code} {r.text[:200]}")
+    except Exception as e:
+        print(f"upload {name}: {e}")
+    return None
+
+def trim_release_assets(release: dict) -> None:
+    """Оставляет в Release только KEEP_ASSETS свежих ассетов."""
+    try:
+        assets = release.get("assets") or []
+        if len(assets) <= KEEP_ASSETS:
+            return
+        for a in sorted(assets, key=lambda x: x.get("created_at", ""))[:-KEEP_ASSETS]:
+            requests.delete(f"{API}/repos/{REPO}/releases/assets/{a['id']}",
+                            headers=_h(timeout=60))
+    except Exception as e:
+        print(f"trim assets: {e}")
+
+# ---------- clips.json ----------
+
+def load_clips_json() -> dict:
+    try:
+        return json.load(open("clips.json"))
+    except Exception:
+        return {"updated": "", "meta": {"mode": "github", "channels": []}, "clips": []}
+
+def save_clips_json(data: dict) -> None:
+    json.dump(data, open("clips.json", "w"), ensure_ascii=False)
+
+def build_clip_entry(path: str, clip: dict, words: list, channel: str,
+                     display: str, title: str, url: str | None,
+                     created: int | None = None) -> dict:
+    size = os.path.getsize(path) if os.path.exists(path) else 0
+    dur = max(0.0, float(clip.get("end", 0)) - float(clip.get("start", 0)))
+    name = os.path.basename(path)
+    created = int(created or time.time())
+    cues = cues_texts_from_words(words, float(clip.get("start", 0)), float(clip.get("end", 0)))
+    tags = [f"#{channel}", "#twitch", "#клипы", "#стрим", "#прикол",
+            "#смешно", "#хайп", "#fyp", "#рек"]
+    if title:
+        for pat, tg in GAME_TAGS:
+            if re.search(pat, title.lower()):
+                tags.append("#" + tg)
+    return {
+        "id": f"{created}_{channel}_{int(clip.get('start', 0))}",
+        "file": name,
+        "url": url or "",
+        "thumb": make_thumb(path, dur),
+        "size": size,
+        "duration": round(dur, 1),
+        "channel": channel,
+        "display": display,
+        "platform": "twitch",
+        "title": title or "",
+        "score": float(clip.get("score", 0)),
+        "hashtags": tags,
+        "caption": make_caption(cues, display),
+        "src": "",
+        "start": int(clip.get("start", 0)),
+        "created": created,
+        "gh": True,
+    }
+
+GAME_TAGS = [
+    ["gta|гта|grand theft", "gta5"],
+    ["cs2|counter|кс2|ксго|контр", "cs2"],
+    ["dota|дота", "dota2"],
+    ["minecraft|майнкрафт", "майнкрафт"],
+    ["valorant|валорант", "valorant"],
+    ["rust| раст", "rust"],
+    ["tarkov|тарков", "тарков"],
+    ["stalker|сталкер", "сталкер"],
+    ["world of warcraft| wow |вов", "wow"],
+    ["марвел|marvel", "marvel"],
+]
+
+def add_entries(data: dict, entries: list) -> dict:
+    seen = {c.get("id") for c in data.get("clips", [])}
+    fresh = [e for e in entries if e["id"] not in seen]
+    data["clips"] = (fresh + data.get("clips", []))[:KEEP_IN_JSON]
+    data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    return data
+
+# ---------- каналы в meta ----------
+
+def refresh_channel_meta(data: dict, channels: list) -> dict:
+    """Кто в эфире / сколько зрителей / название стрима — для верхней ленты."""
+    try:
+        from chat_analyzer import stream_meta
+        meta_ch = []
+        for ch in channels:
+            login = re.sub(r"^https?://(www\.)?twitch\.tv/", "", ch).strip("/").lower()
+            if not login or "/" in login:
+                continue
+            try:
+                st = stream_meta(login) or {}
+            except Exception:
+                st = {}
+            meta_ch.append({"name": login, "display": f"twitch.tv/{login}",
+                            "platform": "twitch", "live": bool(st.get("live")),
+                            "viewers": int(st.get("viewers") or 0),
+                            "title": st.get("title") or ""})
+        if meta_ch:
+            data.setdefault("meta", {})["mode"] = "github"
+            data["meta"]["channels"] = meta_ch
+    except Exception as e:
+        print(f"channel meta: {e}")
+    return data
+
+def subscriptions_channels() -> list:
+    """Каналы из subscriptions.json (сайт может их менять) + config.STREAMERS."""
+    out = []
+    try:
+        subs = json.load(open("subscriptions.json"))
+        out += [c for c in (subs.get("channels") or []) + (subs.get("auto_channels") or [])]
+    except Exception:
+        pass
+    try:
+        from config import STREAMERS
+        out += list(STREAMERS)
+    except Exception:
+        pass
+    seen, uniq = set(), []
+    for c in out:
+        c = str(c).strip()
+        if c and c not in seen:
+            seen.add(c); uniq.append(c)
+    return uniq
+
+# ---------- ntfy ----------
+
+def ntfy_push(path: str, caption: str) -> None:
+    if not NTFY_SEND or not NTFY_TOPIC or not path:
+        return
+    try:
+        if os.path.getsize(path) > NTFY_MAX_BYTES:
+            # видео крупное — шлём текстовое уведомление
+            requests.post(f"https://ntfy.sh/{NTFY_TOPIC}",
+                          data=caption.encode(), timeout=60,
+                          headers={"Title": "Новый клип", "Tags": "video"})
+            return
+        r = requests.put(f"https://ntfy.sh/{NTFY_TOPIC}",
+                         data=open(path, "rb").read(), timeout=600,
+                         headers={"Filename": os.path.basename(path),
+                                  "Title": caption[:150], "Tags": "video",
+                                  "Priority": "default"})
+        print(f"ntfy: HTTP {r.status_code}")
+    except Exception as e:
+        print(f"ntfy: {e}")
+
+# ---------- главный вход ----------
+
+def publish_clips(paths: list, clips: list, words: list,
+                  channel: str, title: str = "") -> None:
+    """Всё сразу: Release, clips.json, ntfy. Ошибки не ломают нарезку."""
+    if not SITE_PUBLISH or not paths:
+        return
+    try:
+        display = f"twitch.tv/{channel}"
+        release = get_or_create_release() if TOKEN else None
+        entries = []
+        for p, c in zip(paths, clips):
+            created = int(time.time()) + len(entries)
+            name = f"{created}_{channel}_{int(c.get('start', 0))}s.mp4"
+            url = upload_asset(release, p, name) if release else None
+            entries.append(build_clip_entry(p, c, words, channel, display,
+                                            title, url, created))
+        data = load_clips_json()
+        data = add_entries(data, entries)
+        data = refresh_channel_meta(data, subscriptions_channels())
+        save_clips_json(data)
+        print(f"clips.json: карточек всего {len(data['clips'])}")
+        trim_release_assets(release) if release else None
+        ntfy_push(paths[0], entries[0]["caption"] if entries else "Новый клип")
+    except Exception as e:
+        print(f"publish: {e}")

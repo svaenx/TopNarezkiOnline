@@ -28,6 +28,7 @@ jobs:
       - name: Прогон нарезальщика
         env:
           TARGETS: ${{ github.event.inputs.targets }}
+          GH_TOKEN: ${{ github.token }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
@@ -36,16 +37,16 @@ jobs:
           else
             python watcher.py
           fi
-      - name: Запомнить обработанные VODы (state.json)
+      - name: Запомнить обработанные VODы и опубликованные клипы
         if: always()
         run: |
-          if [ -f state.json ]; then
+          if [ -f state.json ] || [ -f clips.json ]; then
             git config user.name "clipper-bot"
             git config user.email "actions@github.com"
-            git add state.json
-            if ! git diff --cached --quiet state.json; then
+            git add state.json clips.json 2>/dev/null || true
+            if ! git diff --cached --quiet; then
               git pull --rebase origin main || true
-              git commit -m "state: обработанные VODы" || true
+              git commit -m "state: обработанные VODы + клипы на сайте" || true
               git push || true
             fi
           fi

@@ -39,6 +39,12 @@ def process_live(channel_url: str) -> list[str]:
     try:
         from main import add_subtitles, send_clips
         add_subtitles(paths, words, clips)
+        try:
+            from chat_analyzer import channel_login as _cl
+            import site_publish as _sp
+            _sp.publish_clips(paths, clips, words, _cl(channel_url) or "", "")
+        except Exception as e:
+            print(f"Публикация live-клипов: {e}")
         send_clips(paths)
     except Exception as e:
         print(f"Постобработка live: {e}")

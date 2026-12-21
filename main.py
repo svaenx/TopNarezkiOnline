@@ -8,7 +8,8 @@
    хвост продлевается до «затихания» момента — клипы получаются
    законченными: с началом и с концом)
 4. на клипы выжигаются караоке-субтитры (subtitle_FIXED.py, белый + жёлтый)
-5. готовые клипы уходят в Telegram (если заданы секреты)
+5. клипы публикуются: сайт на Pages (Release + clips.json) + ntfy-пуш
+6. готовые клипы уходят в Telegram (если заданы секреты)
 """
 import os
 import re
@@ -164,8 +165,29 @@ def process_twitch_vod(url: str):
         return url   # обработан, просто без ярких моментов
     paths = cut_clips(url, clips)
     add_subtitles(paths, words, clips)
+    publish_site(paths, clips, words, vid, url)
     send_clips(paths)
     return url if paths else None
+
+def publish_site(paths: list, clips: list, words: list, vid: str | None,
+                 vod_url: str = ""):
+    """Заливает клипы в Release, обновляет clips.json (сайт на Pages), ntfy."""
+    try:
+        import site_publish
+        login, title = "", ""
+        try:
+            from chat_analyzer import vod_meta
+            meta = vod_meta(vid) if vid else None
+            if meta:
+                login, title = meta.get("login") or "", meta.get("title") or ""
+        except Exception:
+            pass
+        if not login:
+            m = re.search(r"twitch\.tv/([a-z0-9_]+)", vod_url or "", re.I)
+            login = (m.group(1) if m and m.group(1) != "videos" else "") or "twitch"
+        site_publish.publish_clips(paths, clips, words, login, title)
+    except Exception as e:
+        print(f"Публикация на сайт пропущена: {e}")
 
 def process_twitch_channel(url: str, skip_vods: tuple = ()):
     """Обрабатывает канал: live-хвост или первый необработанный VOD.

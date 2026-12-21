@@ -19,6 +19,12 @@ Q_COMMENTS = """query Comments($videoID: ID!, $cursor: String) {
 Q_VIEWERS = """query StreamMeta($login: String!) {
   user(login: $login) { stream { viewers } } }"""
 
+Q_STREAM = """query StreamMeta($login: String!) {
+  user(login: $login) { stream { viewers title } } }"""
+
+Q_VOD = """query VodMeta($videoID: ID!) {
+  video(id: $videoID) { title lengthSeconds channel { login } } }"""
+
 def _headers() -> dict:
     return {"Client-ID": CLIENT_ID,
             "Device-ID": _secrets.token_hex(16)}
@@ -69,6 +75,35 @@ def stream_viewers(login: str) -> int | None:
             headers=_headers(), timeout=15)
         st = ((r.json().get("data") or {}).get("user") or {}).get("stream")
         return int(st["viewers"]) if st else None
+    except Exception:
+        return None
+
+def stream_meta(login: str) -> dict | None:
+    """Эфир канала: {"live", "viewers", "title"} (None — не в эфире/ошибка)."""
+    try:
+        r = requests.post(GQL_URL,
+            json={"query": Q_STREAM, "variables": {"login": login}},
+            headers=_headers(), timeout=15)
+        st = ((r.json().get("data") or {}).get("user") or {}).get("stream")
+        if not st:
+            return {"live": False, "viewers": 0, "title": ""}
+        return {"live": True, "viewers": int(st.get("viewers") or 0),
+                "title": str(st.get("title") or "")}
+    except Exception:
+        return None
+
+def vod_meta(vod: str) -> dict | None:
+    """Метаданные VODа: канал, название стрима, длительность."""
+    try:
+        r = requests.post(GQL_URL,
+            json={"query": Q_VOD, "variables": {"videoID": vod}},
+            headers=_headers(), timeout=15)
+        v = ((r.json().get("data") or {}).get("video") or {})
+        if not v:
+            return None
+        return {"login": (((v.get("channel") or {}).get("login")) or "").lower(),
+                "title": str(v.get("title") or ""),
+                "duration": float(v.get("lengthSeconds") or 0)}
     except Exception:
         return None
 
