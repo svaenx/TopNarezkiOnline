@@ -11,10 +11,10 @@ from config import TRIGGER_WORDS, MIN_VIEWERS
 
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 GQL_URL = "https://gql.twitch.tv/gql"
-Q_COMMENTS = """query Comments($videoID: ID!, $cursor: String) {
+Q_COMMENTS = """query Comments($videoID: ID!, $cursor: Cursor) {
   video(id: $videoID) { comments(first: 100, after: $cursor) {
-    edges { node { contentOffsetSeconds comment { commenter { login } fragments { text } } cursor }
-    pageInfo { hasNextPage } } } } }"""
+    edges { node { contentOffsetSeconds commenter { login } message { fragments { text } } } cursor }
+    pageInfo { hasNextPage } } } }"""
 
 Q_VIEWERS = """query StreamMeta($login: String!) {
   user(login: $login) { stream { viewers } } }"""
@@ -24,6 +24,12 @@ Q_STREAM = """query StreamMeta($login: String!) {
 
 Q_VOD = """query VodMeta($videoID: ID!) {
   video(id: $videoID) { title lengthSeconds owner { login } } }"""
+
+Q_CLIPS = """query Clips($login: String!, $period: ClipsPeriod!) {
+  user(login: $login) { clips(first: 60, criteria: { period: $period }) {
+    edges { node { videoOffsetSeconds video { id } viewCount } } } } }"""
+
+CLIPS_PERIODS = ("LAST_DAY", "LAST_WEEK")
 
 def _headers() -> dict:
     return {"Client-ID": CLIENT_ID,
@@ -49,17 +55,29 @@ def fetch_messages(vod: str) -> list[dict]:
             headers=_headers(), timeout=30)
         j = r.json()
         vid = (j.get("data") or {}).get("video")
-        if not vid:
+        if vid is None:
             raise RuntimeError("Twitch GQL ответ: " + str(j)[:400])
-        edges = vid["comments"]["edges"]
+        comments = vid.get("comments")
+        if comments is None:
+            # временный сбой/лимит Twitch: подождать и повторить страницу
+            time.sleep(2.0)
+            r = requests.post(GQL_URL,
+                json={"query": Q_COMMENTS,
+                      "variables": {"videoID": vod, "cursor": cursor}},
+                headers=_headers(), timeout=30)
+            vid = ((r.json().get("data") or {}).get("video") or {})
+            comments = vid.get("comments")
+            if comments is None:
+                break
+        edges = comments["edges"]
         if not edges:
             break
         for e in edges:
             n = e["node"]
-            text = "".join(fr["text"] for fr in n["comment"]["fragments"])
+            text = "".join(fr["text"] for fr in (n.get("message") or {}).get("fragments") or [])
             if text.strip():
                 out.append({"t": int(n["contentOffsetSeconds"]),
-                            "user": ((n["comment"].get("commenter") or {}).get("login") or "anon").lower(),
+                            "user": ((n.get("commenter") or {}).get("login") or "anon").lower(),
                             "text": text.lower()})
         cursor = edges[-1]["cursor"]
         if not vid["comments"]["pageInfo"]["hasNextPage"]:
@@ -111,6 +129,48 @@ def is_too_small(login: str) -> bool:
     """True, если канал в эфире, но онлайна меньше MIN_VIEWERS (не резать мелкие)."""
     v = stream_viewers(login)
     return v is not None and v < MIN_VIEWERS
+
+def clip_hype_marks(login: str, video_id: str | None = None,
+                    max_age_hours: int = 24) -> list[dict]:
+    """Метки хайпа от зрителей: где нарезали клипы (смещение + просмотры).
+
+    Зрительский клип — самый сильный сигнал «здесь было интересно»: момент
+    уже отобран толпой. Возвращает [{"t": сек, "count": клипов, "views": просмотры}],
+    близкие смещения (±90 с) кластеризуются в один момент.
+    """
+    try:
+        marks = []
+        for period in CLIPS_PERIODS[:1 if max_age_hours <= 24 else 2]:
+            r = requests.post(GQL_URL,
+                json={"query": Q_CLIPS,
+                      "variables": {"login": login, "period": period}},
+                headers=_headers(), timeout=20)
+            edges = ((((r.json().get("data") or {}).get("user") or {})
+                      .get("clips") or {}).get("edges")) or []
+            for e in edges:
+                n = e.get("node") or {}
+                off = n.get("videoOffsetSeconds")
+                if off is None or int(off) < 0:
+                    continue
+                if video_id and str((n.get("video") or {}).get("id")) != str(video_id):
+                    continue
+                marks.append({"t": int(off), "views": int(n.get("viewCount") or 0)})
+            if marks:
+                break
+        if not marks:
+            return []
+        marks.sort(key=lambda m: m["t"])
+        out: list[dict] = []
+        for m in marks:
+            if out and m["t"] - out[-1]["t"] <= 90:
+                out[-1]["count"] += 1
+                out[-1]["views"] += m["views"]
+            else:
+                out.append({"t": m["t"], "count": 1, "views": m["views"]})
+        return out
+    except Exception as e:
+        print(f"clips: {e}")
+        return []
 
 def _is_caps(msg: str) -> bool:
     letters = [c for c in msg if c.isalpha()]

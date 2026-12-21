@@ -139,16 +139,39 @@ def send_clips(paths: list) -> None:
 
 # ---------- сценарии ----------
 
+def merge_clip_marks(moments: list, marks: list) -> list:
+    """Клипы зрителей = готовые метки хайпа (момент уже отобран толпой).
+
+    Вес: 22 базово + 1.5 за просмотр (до 20) + 8 за каждый доп. клип рядом.
+    Ближайшее аудио/чат-окно усиливается, иначе создаётся новое.
+    """
+    moments = [dict(m) for m in moments]
+    for mk in marks:
+        score = 22.0 + min(float(mk.get("views", 0)), 20.0) * 1.5 + (float(mk.get("count", 1)) - 1) * 8.0
+        near = [m for m in moments if abs(m["t"] - mk["t"]) < 30]
+        if near:
+            near[0]["score"] += score * 0.6
+        else:
+            moments.append({"t": float(mk["t"]), "score": score})
+    return sorted(moments, key=lambda m: -m["score"])
+
 def process_twitch_vod(url: str):
     print(f"=== Twitch VOD: {url} ===")
+    from chat_analyzer import (vod_id, vod_meta, fetch_messages,
+                               find_chat_spikes, find_hype_spikes, clip_hype_marks)
+    vid = vod_id(url)
+    meta = vod_meta(vid) if vid else None
+    login = (meta or {}).get("login") or ""
+    title = (meta or {}).get("title") or ""
+    if login:
+        print(f"канал: {login} | {title[:70]}")
+
     pcm, words, hits = analyze_audio(url)
     rms = volume_curve(pcm)
     spikes = find_volume_spikes(rms)
     print(f"Крики: {len(spikes)}, слов: {len(words)}, матов: {len(hits)}")
     moments = score_moments(spikes, hits)
 
-    from chat_analyzer import vod_id, fetch_messages, find_chat_spikes, find_hype_spikes
-    vid = vod_id(url)
     if vid:
         msgs = fetch_messages(vid)
         hspikes, ends = find_hype_spikes(msgs)
@@ -158,6 +181,15 @@ def process_twitch_vod(url: str):
             moments = merge_scores(moments, hspikes, ends)
         else:
             moments = merge_scores(moments, find_chat_spikes(msgs), ends)
+
+    # метки хайпа от зрителей: их клипы — самый надёжный признак интересного
+    if login:
+        marks = clip_hype_marks(login, vid)
+        if marks:
+            print(f"Зрительских клипов-меток: {len(marks)} -> "
+                  + ", ".join(f"{int(m['t'])//60}:{int(m['t'])%60:02d}"
+                              f"(x{m['count']},\u2605{m['views']})" for m in marks[:8]))
+            moments = merge_clip_marks(moments, marks)
 
     clips = pick_clips(moments)
     print(f"Моментов отобрано: {len(clips)}")

@@ -30,7 +30,11 @@ MODEL_FILES = ["config.json", "generation_config.json", "model.bin",
                "tokenizer.json", "vocabulary.txt"]
 
 def ensure_model(model_size: str = "base") -> str:
-    """Качает модель whisper напрямую (обход багов huggingface_hub)."""
+    """Качает модель whisper напрямую (обход багов huggingface_hub).
+
+    Необязательные файлы (generation_config.json и т.п.) могут отсутствовать
+    у некоторых размеров модели — их отсутствие не критично.
+    """
     import requests
     d = os.path.join(WORK, f"whisper-{model_size}")
     if os.path.exists(os.path.join(d, "model.bin")):
@@ -38,8 +42,17 @@ def ensure_model(model_size: str = "base") -> str:
     os.makedirs(d, exist_ok=True)
     base = f"https://huggingface.co/Systran/faster-whisper-{model_size}/resolve/main"
     for f in MODEL_FILES:
-        r = requests.get(f"{base}/{f}", stream=True, timeout=300)
-        r.raise_for_status()
+        try:
+            r = requests.get(f"{base}/{f}", stream=True, timeout=300)
+            if r.status_code == 404 and f != "model.bin":
+                print(f"модель: {f} отсутствует (не критично), пропускаю")
+                continue
+            r.raise_for_status()
+        except requests.RequestException:
+            if f == "model.bin":
+                raise
+            print(f"модель: {f} не скачался (не критично), пропускаю")
+            continue
         with open(os.path.join(d, f), "wb") as fh:
             for chunk in r.iter_content(1 << 20):
                 fh.write(chunk)
