@@ -103,7 +103,7 @@ def get_or_create_release() -> dict | None:
         if r.status_code != 404:
             print(f"release GET: HTTP {r.status_code}")
             return None
-        r = requests.post(f"{API}/repos/{REPO}/releases", headers=_h(timeout=30),
+        r = requests.post(f"{API}/repos/{REPO}/releases", headers=_h(), timeout=30,
             json={"tag_name": RELEASE_TAG, "name": "Готовые клипы",
                   "body": "Автоматические нарезки. Свежие сверху на сайте.",
                   "draft": False, "prerelease": False})
@@ -118,7 +118,7 @@ def upload_asset(release: dict, path: str, name: str) -> str | None:
     """Заливает файл в Release, возвращает ссылку для скачивания."""
     try:
         url = release["upload_url"].split("{")[0] + f"?name={name}"
-        r = requests.post(url, headers=_h({"Content-Type": "video/mp4"}, timeout=1800),
+        r = requests.post(url, headers=_h({"Content-Type": "video/mp4"}),
                           data=open(path, "rb").read(), timeout=1800)
         if r.status_code == 201:
             return r.json().get("browser_download_url")
@@ -138,7 +138,7 @@ def trim_release_assets(release: dict) -> None:
             return
         for a in sorted(assets, key=lambda x: x.get("created_at", ""))[:-KEEP_ASSETS]:
             requests.delete(f"{API}/repos/{REPO}/releases/assets/{a['id']}",
-                            headers=_h(timeout=60))
+                            headers=_h(), timeout=60)
     except Exception as e:
         print(f"trim assets: {e}")
 
