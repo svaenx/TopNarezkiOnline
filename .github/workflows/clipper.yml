@@ -4,8 +4,9 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: "Ссылки через запятую: twitch.tv/videos/... или каналы"
-        required: true
+        description: "Ссылки через запятую (пусто = автослежка по списку каналов)"
+        required: false
+        default: ""
   schedule:
     - cron: "0 */6 * * *"
 
