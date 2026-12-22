@@ -316,13 +316,16 @@ def process_twitch_vod(url: str):
                 vdur = dur or float(len(rms))
                 fdir = os.path.join("work", "frames_all")
                 times = sv.sample_frames_grid(pl, vdur, fdir)
-                idx = sv.overview_grid(times, AI_FRAME_STEP_SEC)
+                # обзор: шаг подбираем так, чтобы листов было <= 8 (лимит картинок)
+                ov_step = max(AI_FRAME_STEP_SEC, -(-int(vdur) // (8 * 48)))
+                idx = sv.overview_grid(times, ov_step)
                 sheets = sv.make_sheets(fdir, [times[k] for k in idx],
-                                        files=[f"f{k + 1:06d}.jpg" for k in idx])
+                                        files=[f"f{k + 1:06d}.jpg" for k in idx])[:8]
                 cand = [m for m in moments][:AI_CANDIDATES]
+                # по 1 крупному кадру на кандидата: 8 листов + 12 кадров = 20 картинок
                 tiles = sv.frames_near(fdir, times,
                                        [float(m["t"]) for m in cand],
-                                       os.path.join("work", "frames_cand"))
+                                       os.path.join("work", "frames_cand"))[:12]
                 vres = ai_rank.vision_review(
                     sheets, tiles,
                     [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",

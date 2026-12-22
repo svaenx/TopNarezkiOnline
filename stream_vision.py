@@ -17,7 +17,6 @@ Twitch (любые seek по HLS у Twitch ломаются: ffmpeg зависа
 Листы + кадры кандидатов отправляются нейросети одним запросом.
 """
 import os
-import shutil
 import subprocess
 
 from config import AI_FRAME_STEP_SEC
@@ -131,25 +130,37 @@ def make_sheets(frame_dir: str, times: list[float],
 
 
 def frames_near(frame_dir: str, times: list[float], targets: list[float],
-                out_dir: str, per_moment: int = 3,
+                out_dir: str, per_moment: int = 1,
                 window: float = 75.0) -> list[str]:
     """Крупные кадры кандидатов из уже снятой сетки (никаких новых вычиток).
 
-    Для кандидата t берутся до per_moment ближайших кадров сетки в пределах
-    window секунд. Возвращает список файлов c{i:02d}_{j:02d}.jpg.
+    Для кандидата i берутся до per_moment ближайших кадров сетки в пределах
+    window секунд; на кадр выжигается подпись «кандидат i», чтобы нейросеть
+    связала картинку с моментом. Возвращает c{i:02d}_{j:02d}.jpg.
     """
     os.makedirs(out_dir, exist_ok=True)
     paths: list[str] = []
+    from PIL import Image, ImageDraw, ImageFont
+    try:
+        font = ImageFont.load_default(size=18)
+    except Exception:
+        font = ImageFont.load_default()
     for i, t in enumerate(targets):
         order = sorted(range(len(times)), key=lambda k: abs(float(times[k]) - float(t)))
         picked = sorted(k for k in order[:per_moment]
                         if abs(float(times[k]) - float(t)) <= window)
         for j, k in enumerate(picked, 1):
             src = os.path.join(frame_dir, f"f{k + 1:06d}.jpg")
-            if os.path.exists(src):
-                dst = os.path.join(out_dir, f"c{i:02d}_{j:02d}.jpg")
-                shutil.copyfile(src, dst)
-                paths.append(dst)
+            if not os.path.exists(src):
+                continue
+            dst = os.path.join(out_dir, f"c{i:02d}_{j:02d}.jpg")
+            im = Image.open(src)
+            d = ImageDraw.Draw(im)
+            d.rectangle([0, 0, im.width, 22], fill=(120, 0, 0))
+            d.text((4, 2), f"candidate {i} | t={fmt_t(t)}", fill=(255, 255, 255),
+                   font=font)
+            im.save(dst, quality=85)
+            paths.append(dst)
         if not picked:
             print(f"кадры кандидата {i}: возле {fmt_t(t)} нет кадров сетки")
     return paths
