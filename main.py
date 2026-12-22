@@ -20,7 +20,9 @@ from downloader import download_audio, live_url, latest_twitch_vods
 from cutter import cut_clips
 from config import (CLIP_AFTER_SEC, MIN_VIEWERS,
                     SUBTITLES, SUBS_STYLE, SUBS_FONTSIZE, SUBS_CENSOR, TELEGRAM_SEND,
-                    PROFANITY)
+                    PROFANITY,
+                    AI_STRICT, AI_MIN_SCORE, AI_MAX_CLIPS, AI_VISION,
+                    AI_FRAME_STEP_SEC, AI_CANDIDATES)
 
 def is_twitch(url: str) -> bool:
     return "twitch.tv" in url
@@ -176,6 +178,69 @@ def build_windows(spikes_chat: list, moments_audio: list, marks: list) -> list:
             out.append(w)
     return out
 
+def build_stream_map(msgs: list, rms, marks: list, duration: float,
+                     bucket: int = 60) -> list:
+    """Карта ВСЕГО стрима по минутам для нейросети: чат, горячие слова категорий,
+    скучные слова, громкость (крики), метки зрительских клипов.
+
+    Нейросеть получает весь стрим целиком — даже минуты без всплесков, но с
+    активным чатом или криками, — и сама решает, что резать. Пустые минуты
+    (нет чата/криков/меток) в карту не пишем — экономим токены.
+    """
+    import numpy as np
+    from config import MOMENT_CATEGORIES, CATEGORY_WEIGHTS, BORING_WORDS
+    msgs = sorted(msgs or [], key=lambda m: float(m.get("t", 0)))
+    last_msg = float(msgs[-1]["t"]) if msgs else 0.0
+    dur = max(float(duration or 0), last_msg + 1.0, float(len(rms)))
+    if dur > 4 * 3600:
+        bucket = 120              # длинные стримы: шаг 2 мин (экономия токенов)
+    base = float(np.median(rms[rms > 0])) if len(rms) else 0.0
+    catw = {w.lower(): c for c, ws in MOMENT_CATEGORIES.items() for w in ws}
+    boring = {w.lower() for w in BORING_WORDS}
+    marks_t = [float(m["t"]) for m in (marks or [])]
+    rows, p = [], 0
+    for t0 in range(0, int(dur), bucket):
+        chat, hot, bor = 0, {}, 0
+        while p < len(msgs) and float(msgs[p]["t"]) < t0:
+            p += 1
+        q = p
+        while q < len(msgs) and float(msgs[q]["t"]) < t0 + bucket:
+            chat += 1
+            for w in re.findall(r"[а-яёa-z]{3,}", str(msgs[q]["text"])):
+                c = catw.get(w)
+                if c:
+                    hot[c] = hot.get(c, 0.0) + CATEGORY_WEIGHTS[c]
+                elif w in boring:
+                    bor += 1
+            q += 1
+        r_seg = rms[t0:t0 + bucket]
+        r = float(np.max(r_seg)) if len(r_seg) else 0.0
+        loud = round(r / base, 1) if base > 0 else 0.0
+        near_mark = any(t0 - bucket < mk < t0 + bucket for mk in marks_t)
+        if not chat and not hot and not near_mark and loud < 1.8:
+            continue
+        rows.append({"t": t0, "chat": chat,
+                     "hot": dict(sorted(hot.items(), key=lambda kv: -kv[1])[:3]),
+                     "boring": bor, "loud": loud, "clip": int(near_mark)})
+    # добиваем карту «тихими» диапазонами: нейросеть видит ВЕСЬ стрим без дыр,
+    # включая полную скуку — это тоже информация («здесь ничего не происходило»)
+    filled, prev_end = [], 0
+
+    def quiet_row(lo: int, hi: int) -> dict:
+        seg = rms[lo:hi] if len(rms) else []
+        gloud = round(float(np.max(seg)) / base, 1) if len(seg) and base > 0 else 0.0
+        return {"t": lo, "quiet": max(1, int((hi - lo) // bucket)), "chat": 0,
+                "hot": {}, "boring": 0, "loud": gloud, "clip": 0}
+
+    for row in rows:
+        if row["t"] > prev_end:
+            filled.append(quiet_row(prev_end, row["t"]))
+        filled.append(row)
+        prev_end = row["t"] + bucket
+    if prev_end < int(dur):
+        filled.append(quiet_row(prev_end, int(dur)))
+    return filled[:320]
+
 def process_twitch_vod(url: str):
     print(f"=== Twitch VOD: {url} ===")
     from chat_analyzer import (vod_id, vod_meta, fetch_messages,
@@ -184,6 +249,7 @@ def process_twitch_vod(url: str):
     meta = vod_meta(vid) if vid else None
     login = (meta or {}).get("login") or ""
     title = (meta or {}).get("title") or ""
+    dur = float((meta or {}).get("duration") or 0)
     if login:
         print(f"канал: {login} | {title[:70]}")
 
@@ -194,6 +260,7 @@ def process_twitch_vod(url: str):
     print(f"Крики/всплески громкости: {len(spikes)}")
     moments = score_moments(spikes, [])
 
+    msgs: list = []
     hspikes, ends = [], []
     if vid:
         msgs = fetch_messages(vid)
@@ -209,18 +276,96 @@ def process_twitch_vod(url: str):
                           f"(x{m['count']},★{m['views']})" for m in marks[:8]))
         moments = merge_clip_marks(moments, marks)
 
-    # --- нейро-рейтинг: драки/ссоры/шум/смех/чат/юмор, скучное -> в корзину ---
+    # --- нейро-редактор: карта ВСЕГО стрима + вердикт по кандидатам ---
+    ai_ok = False
+    ranked: list = []
     try:
         import ai_rank
+        smap = build_stream_map(msgs, rms, marks, dur)
+        print(f"Карта стрима для нейросети: {len(smap)} минут "
+              f"(стрим ~{int(dur or len(rms)) // 60} мин)")
         wins = build_windows(hspikes, moments, marks)
-        ranked = ai_rank.rank_moments(wins, login, title)
+        ranked, extras = ai_rank.rank_moments(wins, login, title, stream_map=smap)
+        ai_ok = bool(ai_rank.LAST_ENGINE)
         n_before = len(moments)
         moments = ai_rank.apply_to_moments(moments, ranked)
+        # extra: моменты, найденные нейросетью на карте (без сигналов-кандидатов)
+        for x in extras or []:
+            if not any(abs(m["t"] - float(x["t"])) < 60 for m in moments):
+                moments.append({"t": float(x["t"]),
+                                "score": 40.0 + 3.0 * float(x.get("score10") or 5),
+                                "ai_cat": x.get("cat") or "",
+                                "ai_title": x.get("title") or "",
+                                "ai_tags": x.get("tags") or [],
+                                "ai_score10": float(x.get("score10") or 5),
+                                "ai_keep": True})
+        moments = sorted(moments, key=lambda m: -float(m.get("score", 0)))
         print(f"Нейро-фильтр: {n_before} -> {len(moments)} моментов "
-              f"(движок: {ai_rank.available()}; категории: "
-              + ", ".join(sorted({m.get('ai_cat','') for m in moments if m.get('ai_cat')})) + ")")
+              f"(движок: {ai_rank.LAST_ENGINE or 'эвристика'}; категории: "
+              + ", ".join(sorted({m.get('ai_cat', '') for m in moments if m.get('ai_cat')})) + ")")
     except Exception as e:
         print(f"ai: пропущен ({e})")
+
+    # --- нейросеть смотрит КАДРЫ всего стрима (если провайдер умеет зрение) ---
+    if ai_ok and AI_VISION and ranked:
+        try:
+            import shutil
+            import stream_vision as sv
+            pl = sv.low_playlist(url)
+            if pl:
+                vdur = dur or float(len(rms))
+                step = max(AI_FRAME_STEP_SEC, int(vdur / 288) + 1)
+                fdir = os.path.join("work", "frames_all")
+                times = sv.sample_frames(pl, vdur, fdir, step)
+                sheets = sv.make_sheets(fdir, times)
+                cand = [m for m in moments][:AI_CANDIDATES]
+                tiles = sv.candidate_tiles(pl, [float(m["t"]) for m in cand],
+                                           os.path.join("work", "frames_cand"))
+                vres = ai_rank.vision_review(
+                    sheets, tiles,
+                    [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
+                      "title": m.get("ai_title") or ""} for i, m in enumerate(cand)],
+                    login, title)
+                got = {int(v["i"]): v for v in (vres or [])
+                       if isinstance(v, dict) and v.get("i") is not None}
+                for i, m in enumerate(cand):
+                    v = got.get(i) or {}
+                    if "keep" in v:
+                        m["ai_keep"] = bool(v["keep"])
+                        if not m["ai_keep"]:
+                            m["boring"] = True
+                    try:
+                        if v.get("score") is not None:
+                            m["ai_score10"] = max(0.0, min(10.0, float(v["score"])))
+                    except Exception:
+                        pass
+                    if str(v.get("cat", "")).lower() in ai_rank.CATS:
+                        m["ai_cat"] = str(v["cat"]).lower()
+                    if v.get("title"):
+                        m["ai_title"] = str(v["title"])[:60]
+                moments = sorted([m for m in moments if not m.get("boring")],
+                                 key=lambda m: -float(m.get("score", 0)))
+                print(f"vision: проверено {len(got)}/{len(cand)} кандидатов по кадрам")
+                shutil.rmtree(fdir, ignore_errors=True)
+                shutil.rmtree(os.path.join("work", "frames_cand"), ignore_errors=True)
+            else:
+                print("vision: плейлист недоступен — только текстовый вердикт")
+        except Exception as e:
+            print(f"vision: пропущен ({e})")
+
+    # --- СТРОГО: режем ТОЛЬКО лучшие моменты по мнению нейросети ---
+    if ai_ok and AI_STRICT:
+        strict = [m for m in moments
+                  if m.get("ai_keep") and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE]
+        if strict:
+            strict.sort(key=lambda m: -(float(m.get("ai_score10") or 0)))
+            strict = strict[:AI_MAX_CLIPS]
+            print(f"Вердикт нейросети: режу ТОЛЬКО {len(strict)} лучших "
+                  f"(порог {AI_MIN_SCORE}/10, кандидатов было {len(moments)})")
+            moments = strict
+        else:
+            print("Нейросеть: достойных моментов на стриме нет — не нарезаем")
+            moments = []
 
     clips = pick_clips(moments)
     print(f"Моментов отобрано: {len(clips)}")

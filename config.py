@@ -95,6 +95,18 @@ for _ws in MOMENT_CATEGORIES.values():
             TRIGGER_WORDS.append(_w)
 TRIGGER_WORDS.extend(w for w in BORING_WORDS if w not in TRIGGER_WORDS)
 
+# --- Нейро-редактор: смотрит ВЕСЬ стрим и решает, что резать ---
+# Карта стрима по минутам (чат + громкость + горячие слова) уходит нейросети
+# целиком, плюс она смотрит кадры (раскадровка всего стрима), если провайдер
+# умеет зрение (Gemini/OpenRouter/GitHub Models). Режется ТОЛЬКО то, что
+# нейросеть одобрила: keep=true и оценка >= AI_MIN_SCORE, не более AI_MAX_CLIPS.
+AI_STRICT = True          # строгое «только лучшее по мнению нейросети»
+AI_MIN_SCORE = 6          # порог оценки 0-10 для нарезки клипа
+AI_MAX_CLIPS = 8          # максимум клипов с одного стрима по вердикту
+AI_VISION = True          # нейросеть смотрит кадры (если провайдер умеет)
+AI_FRAME_STEP_SEC = 60    # шаг кадров обзорной раскадровки (сек)
+AI_CANDIDATES = 12        # сколько кандидатов проверять по кадрам
+
 SPIKE_FACTOR = 3.0
 WINDOW_SEC = 10
 CLIP_BEFORE_SEC = 30
