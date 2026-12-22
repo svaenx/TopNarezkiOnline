@@ -164,12 +164,22 @@ def build_clip_entry(path: str, clip: dict, words: list, channel: str,
     name = os.path.basename(path)
     created = int(created or time.time())
     cues = cues_texts_from_words(words, float(clip.get("start", 0)), float(clip.get("end", 0)))
-    tags = [f"#{channel}", "#twitch", "#клипы", "#стрим", "#прикол",
-            "#смешно", "#хайп", "#fyp", "#рек"]
+    tags = [f"#{channel}", "#twitch", "#клипы", "#стрим"]
+    # нейро-категория момента -> хэштег (#драки/#ссоры/#смех/#юмор/...)
+    cat = str(clip.get("ai_cat") or "").strip()
+    if cat and cat != "чат":
+        tags.append("#" + cat)
+    for t in clip.get("ai_tags") or []:
+        t = str(t).strip()
+        if t and t not in tags:
+            tags.append("#" + t)
+    tags += ["#хайп", "#fyp", "#рек"]
     if title:
         for pat, tg in GAME_TAGS:
             if re.search(pat, title.lower()):
                 tags.append("#" + tg)
+    # название карточки: нейро-название, если придумал, иначе название стрима
+    card_title = str(clip.get("ai_title") or "").strip() or (title or "")
     return {
         "id": f"{created}_{channel}_{int(clip.get('start', 0))}",
         "file": name,
@@ -180,7 +190,7 @@ def build_clip_entry(path: str, clip: dict, words: list, channel: str,
         "channel": channel,
         "display": display,
         "platform": "twitch",
-        "title": title or "",
+        "title": card_title[:80],
         "score": float(clip.get("score", 0)),
         "hashtags": tags,
         "caption": make_caption(cues, display),

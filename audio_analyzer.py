@@ -95,7 +95,9 @@ def pick_clips(moments: list[dict]) -> list[dict]:
         if any(not (end < c["start"] - MIN_CLIP_GAP_SEC or
                     start > c["end"] + MIN_CLIP_GAP_SEC) for c in clips):
             continue
-        clips.append({"start": start, "end": end, "score": round(m["score"], 1)})
+        clips.append({"start": start, "end": end, "score": round(m["score"], 1),
+                      **{k: m[k] for k in ("ai_cat", "ai_title", "ai_tags")
+                         if m.get(k)}})
         if len(clips) >= MAX_CLIPS_PER_STREAM:
             break
     return clips
@@ -111,3 +113,37 @@ def find_moments_audio(url: str, model_size: str = "base") -> list[dict]:
     print(f"Матов найдено: {len(hits)}")
     json.dump(words, open(os.path.join(WORK, "words.json"), "w"), ensure_ascii=False)
     return pick_clips(score_moments(spikes, hits))
+
+def transcribe_clip_words(clip_paths: list[str], clips: list[dict],
+                          model_size: str = "base") -> list[dict]:
+    """Whisper ТОЛЬКО по нарезанным клипам (вместо всего VODа).
+
+    Это ускоряет прогон в ~20 раз: вместо 2-4 часов транскрипции 8-часового
+    стрима — по ~15-25 секунд на каждый минутный клип. Времена слов сдвигаются
+    к абсолютному времени VODа (t0 += start), как будто распознали весь стрим —
+    субтитры и подписи работают без изменений.
+    """
+    import subprocess as _sp
+    words: list[dict] = []
+    for path, c in zip(clip_paths, clips):
+        if not os.path.exists(path):
+            continue
+        start = float(c.get("start", 0))
+        pcm_clip = path + ".pcm"
+        try:
+            _sp.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                     "-i", path, "-ac", "1", "-ar", "16000",
+                     "-f", "s16le", "-y", pcm_clip], check=True, timeout=180)
+            w = transcribe_words(pcm_clip, model_size)
+            shifted = [{"t0": x["t0"] + start, "t1": x["t1"] + start,
+                        "word": x["word"]} for x in w]
+            words.extend(shifted)
+            print(f"whisper[{os.path.basename(path)}]: {len(shifted)} слов")
+        except Exception as e:
+            print(f"whisper[{path}]: {e}")
+        finally:
+            if os.path.exists(pcm_clip):
+                os.remove(pcm_clip)
+    words.sort(key=lambda x: x["t0"])
+    print(f"Слов распознано (по клипам): {len(words)}")
+    return words

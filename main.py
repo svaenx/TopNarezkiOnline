@@ -14,8 +14,8 @@
 import os
 import re
 import sys
-from audio_analyzer import (volume_curve, find_volume_spikes, transcribe_words,
-                            profanity_hits, score_moments, pick_clips)
+from audio_analyzer import (volume_curve, find_volume_spikes, score_moments,
+                            pick_clips, transcribe_clip_words)
 from downloader import download_audio, live_url, latest_twitch_vods
 from cutter import cut_clips
 from config import (CLIP_AFTER_SEC, MIN_VIEWERS,
@@ -155,6 +155,27 @@ def merge_clip_marks(moments: list, marks: list) -> list:
             moments.append({"t": float(mk["t"]), "score": score})
     return sorted(moments, key=lambda m: -m["score"])
 
+def build_windows(spikes_chat: list, moments_audio: list, marks: list) -> list:
+    """Окна для нейросети: чат-хайп + аудио-всплески + клипы зрителей."""
+    wins = []
+    for s in spikes_chat or []:
+        wins.append({"t": float(s.get("t", 0)), "score": float(s.get("weight", 0)),
+                     "top": list(s.get("top") or [])})
+    for m in moments_audio or []:
+        wins.append({"t": float(m.get("t", 0)), "score": float(m.get("score", 0)),
+                     "top": []})
+    for mk in marks or []:
+        wins.append({"t": float(mk.get("t", 0)),
+                     "score": 22.0 + min(float(mk.get("views", 0)), 20.0) * 1.5,
+                     "top": []})
+    # дедуп близких окон (< 45 c) — оставляем с большим score
+    wins.sort(key=lambda w: -w["score"])
+    out = []
+    for w in wins:
+        if all(abs(w["t"] - o["t"]) >= 45 for o in out):
+            out.append(w)
+    return out
+
 def process_twitch_vod(url: str):
     print(f"=== Twitch VOD: {url} ===")
     from chat_analyzer import (vod_id, vod_meta, fetch_messages,
@@ -166,30 +187,40 @@ def process_twitch_vod(url: str):
     if login:
         print(f"канал: {login} | {title[:70]}")
 
-    pcm, words, hits = analyze_audio(url)
+    # --- быстрая фаза: громкость без whisper (транскрипция только клипов) ---
+    pcm = download_audio(url)
     rms = volume_curve(pcm)
     spikes = find_volume_spikes(rms)
-    print(f"Крики: {len(spikes)}, слов: {len(words)}, матов: {len(hits)}")
-    moments = score_moments(spikes, hits)
+    print(f"Крики/всплески громкости: {len(spikes)}")
+    moments = score_moments(spikes, [])
 
+    hspikes, ends = [], []
     if vid:
         msgs = fetch_messages(vid)
         hspikes, ends = find_hype_spikes(msgs)
         print(f"Сообщений чата: {len(msgs)}, хайп-всплесков: {len(hspikes)}, "
               f"концов моментов: {len(ends)}")
-        if hspikes:
-            moments = merge_scores(moments, hspikes, ends)
-        else:
-            moments = merge_scores(moments, find_chat_spikes(msgs), ends)
+        moments = merge_scores(moments, hspikes or find_chat_spikes(msgs), ends)
 
-    # метки хайпа от зрителей: их клипы — самый надёжный признак интересного
-    if login:
-        marks = clip_hype_marks(login, vid)
-        if marks:
-            print(f"Зрительских клипов-меток: {len(marks)} -> "
-                  + ", ".join(f"{int(m['t'])//60}:{int(m['t'])%60:02d}"
-                              f"(x{m['count']},\u2605{m['views']})" for m in marks[:8]))
-            moments = merge_clip_marks(moments, marks)
+    marks = clip_hype_marks(login, vid) if login else []
+    if marks:
+        print(f"Зрительских клипов-меток: {len(marks)} -> "
+              + ", ".join(f"{int(m['t'])//60}:{int(m['t'])%60:02d}"
+                          f"(x{m['count']},★{m['views']})" for m in marks[:8]))
+        moments = merge_clip_marks(moments, marks)
+
+    # --- нейро-рейтинг: драки/ссоры/шум/смех/чат/юмор, скучное -> в корзину ---
+    try:
+        import ai_rank
+        wins = build_windows(hspikes, moments, marks)
+        ranked = ai_rank.rank_moments(wins, login, title)
+        n_before = len(moments)
+        moments = ai_rank.apply_to_moments(moments, ranked)
+        print(f"Нейро-фильтр: {n_before} -> {len(moments)} моментов "
+              f"(движок: {ai_rank.available()}; категории: "
+              + ", ".join(sorted({m.get('ai_cat','') for m in moments if m.get('ai_cat')})) + ")")
+    except Exception as e:
+        print(f"ai: пропущен ({e})")
 
     clips = pick_clips(moments)
     print(f"Моментов отобрано: {len(clips)}")
@@ -202,28 +233,31 @@ def process_twitch_vod(url: str):
             paths = verticalize(paths, login, title)
         except Exception as e:
             print(f"vertical: пропущен ({e})")
+    # whisper только по коротким клипам (в ~20 раз быстрее полной транскрипции)
+    words = transcribe_clip_words(paths, clips)
     add_subtitles(paths, words, clips)
-    publish_site(paths, clips, words, vid, url)
+    publish_site(paths, clips, words, vid, url, login, title)
     send_clips(paths)
     return url if paths else None
 
 def publish_site(paths: list, clips: list, words: list, vid: str | None,
-                 vod_url: str = ""):
+                 vod_url: str = "", channel: str = "", title: str = ""):
     """Заливает клипы в Release, обновляет clips.json (сайт на Pages), ntfy."""
     try:
         import site_publish
-        login, title = "", ""
-        try:
-            from chat_analyzer import vod_meta
-            meta = vod_meta(vid) if vid else None
-            if meta:
-                login, title = meta.get("login") or "", meta.get("title") or ""
-        except Exception:
-            pass
+        login, vtitle = channel, title
+        if not login:
+            try:
+                from chat_analyzer import vod_meta
+                meta = vod_meta(vid) if vid else None
+                if meta:
+                    login, vtitle = meta.get("login") or "", meta.get("title") or ""
+            except Exception:
+                pass
         if not login:
             m = re.search(r"twitch\.tv/([a-z0-9_]+)", vod_url or "", re.I)
             login = (m.group(1) if m and m.group(1) != "videos" else "") or "twitch"
-        site_publish.publish_clips(paths, clips, words, login, title)
+        site_publish.publish_clips(paths, clips, words, login, vtitle)
     except Exception as e:
         print(f"Публикация на сайт пропущена: {e}")
 
