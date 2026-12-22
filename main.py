@@ -314,13 +314,15 @@ def process_twitch_vod(url: str):
             pl = sv.low_playlist(url)
             if pl:
                 vdur = dur or float(len(rms))
-                step = max(AI_FRAME_STEP_SEC, int(vdur / 288) + 1)
                 fdir = os.path.join("work", "frames_all")
-                times = sv.sample_frames(pl, vdur, fdir, step)
-                sheets = sv.make_sheets(fdir, times)
+                times = sv.sample_frames_grid(pl, vdur, fdir)
+                idx = sv.overview_grid(times, AI_FRAME_STEP_SEC)
+                sheets = sv.make_sheets(fdir, [times[k] for k in idx],
+                                        files=[f"f{k + 1:06d}.jpg" for k in idx])
                 cand = [m for m in moments][:AI_CANDIDATES]
-                tiles = sv.candidate_tiles(pl, [float(m["t"]) for m in cand],
-                                           os.path.join("work", "frames_cand"))
+                tiles = sv.frames_near(fdir, times,
+                                       [float(m["t"]) for m in cand],
+                                       os.path.join("work", "frames_cand"))
                 vres = ai_rank.vision_review(
                     sheets, tiles,
                     [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
