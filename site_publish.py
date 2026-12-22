@@ -255,6 +255,17 @@ def subscriptions_channels() -> list:
 
 # ---------- ntfy ----------
 
+def _hdr(s: str) -> str:
+    """HTTP-заголовки не умеют кириллицу (latin-1) — кодируем по RFC 2047
+    (?utf-8?B?...?=), ntfy её разворачивает обратно в UTF-8."""
+    s = str(s or "")
+    try:
+        s.encode("latin-1")
+        return s
+    except UnicodeEncodeError:
+        b64 = base64.b64encode(s.encode("utf-8")).decode("ascii")
+        return f"?utf-8?B?{b64}?="
+
 def ntfy_push(path: str, caption: str) -> None:
     if not NTFY_SEND or not NTFY_TOPIC or not path:
         return
@@ -262,13 +273,20 @@ def ntfy_push(path: str, caption: str) -> None:
         if os.path.getsize(path) > NTFY_MAX_BYTES:
             # видео крупное — шлём текстовое уведомление
             requests.post(f"https://ntfy.sh/{NTFY_TOPIC}",
-                          data=caption.encode(), timeout=60,
-                          headers={"Title": "Новый клип", "Tags": "video"})
+                          data=caption.encode("utf-8"), timeout=60,
+                          headers={"Title": _hdr("Новый клип"),
+                                   "Tags": "video"})
             return
+        name = os.path.basename(path)
+        try:
+            name.encode("latin-1")
+        except UnicodeEncodeError:
+            name = name.encode("ascii", "ignore").decode() or "clip.mp4"
         r = requests.put(f"https://ntfy.sh/{NTFY_TOPIC}",
                          data=open(path, "rb").read(), timeout=600,
-                         headers={"Filename": os.path.basename(path),
-                                  "Title": caption[:150], "Tags": "video",
+                         headers={"Filename": name,
+                                  "Title": _hdr(caption[:150]),
+                                  "Tags": "video",
                                   "Priority": "default"})
         print(f"ntfy: HTTP {r.status_code}")
     except Exception as e:

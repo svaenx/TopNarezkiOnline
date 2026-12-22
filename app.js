@@ -588,8 +588,8 @@
     }
     var dur = document.createElement("span");
     dur.className = "tag";
-    dur.textContent = fmtDur(clip.duration || 60);
-    right.appendChild(dur);
+    dur.textContent = fmtDur(clip.duration || 0);
+    if (clip.duration > 0) right.appendChild(dur);   // бэкфилл-карточки без длительности — чип не рисуем
     chips.appendChild(right);
 
     thumb.appendChild(chips);
@@ -2105,12 +2105,22 @@
 
   var srv = detectServer();
   state.server = srv || "";
-  var DEFAULT_GH_REPO = "qwied/TikTokAuto";   // этот сайт живёт в этом репозитории
-  // Миграция: в старых версиях сайта репо по умолчанию было неверным
-  // (qwied/streamclipper) — пользователь сохранил его, и раздел «Каналы»
-  // ловил ошибки. Тихо заменяем на настоящий репозиторий.
+  // Репозиторий проекта: берём из адреса github.io (svaenx.github.io/TopNarezkiOnline
+  // → svaenx/TopNarezkiOnline), чтобы сайт выживал при переименовании. Фолбэк —
+  // актуальный репозиторий.
+  var DEFAULT_GH_REPO = (function () {
+    try {
+      var m = location.hostname.match(/^([a-z0-9-]+)\.github\.io$/i);
+      var seg = (location.pathname.split("/")[1] || "").replace(/\.html?$/i, "");
+      if (m && seg) return m[1] + "/" + seg;
+    } catch (e) {}
+    return "svaenx/TopNarezkiOnline";
+  })();
+  // Миграция: старые версии сайта сохраняли несуществующие репозитории
+  // (qwied/TikTokAuto, qwied/streamclipper) — раздел «Каналы» ловил 404.
+  // Тихо заменяем на настоящий репозиторий.
   var savedRepo = lsGet(LS_GH_REPO, "");
-  if (String(savedRepo).toLowerCase() === "qwied/streamclipper") {
+  if (/^qwied\//i.test(String(savedRepo))) {
     savedRepo = "";
     try { lsSet(LS_GH_REPO, DEFAULT_GH_REPO); } catch (e) {}
   }

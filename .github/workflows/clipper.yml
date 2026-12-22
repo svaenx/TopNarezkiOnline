@@ -41,16 +41,30 @@ jobs:
       - name: Запомнить обработанные VODы и опубликованные клипы
         if: always()
         run: |
+          set +e
           if [ -f state.json ] || [ -f clips.json ]; then
             git config user.name "clipper-bot"
             git config user.email "actions@github.com"
             git add state.json clips.json 2>/dev/null || true
             if ! git diff --cached --quiet; then
-              git pull --rebase origin main || (git rebase --abort 2>/dev/null; git pull --no-rebase -X ours origin main || true)
+              # ВАЖНО: сначала коммит, потом pull --rebase (при заполненном
+              # индексе rebase падает с exit 128 и состояние терялось навсегда)
               git commit -m "state: обработанные VODы + клипы на сайте" || true
-              git push || true
+              for i in 1 2 3; do
+                if git pull --rebase origin main; then
+                  if git push; then
+                    echo "state: успешно запушено (попытка $i)"
+                    break
+                  fi
+                else
+                  git rebase --abort 2>/dev/null || true
+                  git pull --no-rebase -X ours origin main || true
+                fi
+                sleep 10
+              done
             fi
           fi
+          exit 0
       - uses: actions/upload-artifact@v4
         if: always()
         with:
