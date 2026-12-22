@@ -7,7 +7,8 @@
 получалась законченной (начало = 30 с до пика, конец = до затихания чата).
 """
 import re, time, requests, collections, secrets as _secrets
-from config import TRIGGER_WORDS, MIN_VIEWERS
+from config import (TRIGGER_WORDS, MIN_VIEWERS, MOMENT_CATEGORIES,
+                    CATEGORY_WEIGHTS, BORING_WORDS)
 
 CLIENT_ID = "kimne78kx3ncx6brgo4mv6wki5h1ko"
 GQL_URL = "https://gql.twitch.tv/gql"
@@ -186,7 +187,17 @@ def find_hype_spikes(events: list[dict], cooldown: float = 180.0) -> tuple[list,
     from hype_detector_v3 import HypeDetector
     if not events:
         return [], []
-    det = HypeDetector({"keywords": {w.lower(): 1.0 for w in TRIGGER_WORDS}},
+    # слова интересных категорий весят больше (драки/ссоры/смех/юмор — то,
+    # что должно попадать в клипы), скучные слова (фарм/вкачка/скучно)
+    # наоборот гасят момент — «без скучных отрезков»
+    kw = {w.lower(): 1.0 for w in TRIGGER_WORDS}
+    for cat, words in (MOMENT_CATEGORIES or {}).items():
+        wgt = float(CATEGORY_WEIGHTS.get(cat, 1.0))
+        for w in words:
+            kw[w.lower()] = wgt
+    for w in BORING_WORDS:
+        kw[w.lower()] = -1.2
+    det = HypeDetector({"keywords": kw},
                        channel="vod-replay", window=10.0,
                        base_cooldown=cooldown, max_per_hour=12,
                        keep=15 * 60.0)
