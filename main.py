@@ -242,6 +242,11 @@ def build_stream_map(msgs: list, rms, marks: list, duration: float,
     return filled[:320]
 
 def process_twitch_vod(url: str):
+    import time as _time
+    _t0 = _time.time()
+    def _stage(name):
+        print(f"[тайминг] {name}: {_time.time() - _t0:.0f} c")
+
     print(f"=== Twitch VOD: {url} ===")
     from chat_analyzer import (vod_id, vod_meta, fetch_messages,
                                find_chat_spikes, find_hype_spikes, clip_hype_marks)
@@ -253,9 +258,32 @@ def process_twitch_vod(url: str):
     if login:
         print(f"канал: {login} | {title[:70]}")
 
-    # --- быстрая фаза: громкость без whisper (транскрипция только клипов) ---
-    pcm = download_audio(url)
-    rms = volume_curve(pcm)
+    # --- чтение стрима: если возможно, кадры для нейросети + звук ОДНИМ проходом
+    # (последовательное чтение низкого качества — единственный надёжный путь) ---
+    pl = None
+    if AI_VISION:
+        try:
+            import stream_vision as sv
+            pl = sv.low_playlist(url)
+        except Exception as e:
+            print(f"vision: плейлист не получен ({e})")
+    fdir = os.path.join("work", "frames_all")
+    times: list = []
+    pcm_path = os.path.join("work", "audio.pcm")
+    if pl:
+        try:
+            import stream_vision as sv
+            times = sv.read_stream(pl, dur or 0, fdir, pcm_path)
+        except Exception as e:
+            print(f"vision: комбинированное чтение не удалось ({e}) -> только аудио")
+            times = []
+    if times:
+        rms = volume_curve(pcm_path)
+        _stage("чтение стрима (кадры+звук)")
+    else:
+        pcm = download_audio(url)
+        rms = volume_curve(pcm)
+        _stage("аудио")
     spikes = find_volume_spikes(rms)
     print(f"Крики/всплески громкости: {len(spikes)}")
     moments = score_moments(spikes, [])
@@ -268,6 +296,7 @@ def process_twitch_vod(url: str):
         print(f"Сообщений чата: {len(msgs)}, хайп-всплесков: {len(hspikes)}, "
               f"концов моментов: {len(ends)}")
         moments = merge_scores(moments, hspikes or find_chat_spikes(msgs), ends)
+        _stage("чат VODа")
 
     marks = clip_hype_marks(login, vid) if login else []
     if marks:
@@ -307,54 +336,49 @@ def process_twitch_vod(url: str):
         print(f"ai: пропущен ({e})")
 
     # --- нейросеть смотрит КАДРЫ всего стрима (если провайдер умеет зрение) ---
-    if ai_ok and AI_VISION and ranked:
+    if ai_ok and AI_VISION and times and ranked:
         try:
             import shutil
             import stream_vision as sv
-            pl = sv.low_playlist(url)
-            if pl:
-                vdur = dur or float(len(rms))
-                fdir = os.path.join("work", "frames_all")
-                times = sv.sample_frames_grid(pl, vdur, fdir)
-                # обзор: шаг подбираем так, чтобы листов было <= 8 (лимит картинок)
-                ov_step = max(AI_FRAME_STEP_SEC, -(-int(vdur) // (8 * 48)))
-                idx = sv.overview_grid(times, ov_step)
-                sheets = sv.make_sheets(fdir, [times[k] for k in idx],
-                                        files=[f"f{k + 1:06d}.jpg" for k in idx])[:8]
-                cand = [m for m in moments][:AI_CANDIDATES]
-                # по 1 крупному кадру на кандидата: 8 листов + 12 кадров = 20 картинок
-                tiles = sv.frames_near(fdir, times,
-                                       [float(m["t"]) for m in cand],
-                                       os.path.join("work", "frames_cand"))[:12]
-                vres = ai_rank.vision_review(
-                    sheets, tiles,
-                    [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
-                      "title": m.get("ai_title") or ""} for i, m in enumerate(cand)],
-                    login, title)
-                got = {int(v["i"]): v for v in (vres or [])
-                       if isinstance(v, dict) and v.get("i") is not None}
-                for i, m in enumerate(cand):
-                    v = got.get(i) or {}
-                    if "keep" in v:
-                        m["ai_keep"] = bool(v["keep"])
-                        if not m["ai_keep"]:
-                            m["boring"] = True
-                    try:
-                        if v.get("score") is not None:
-                            m["ai_score10"] = max(0.0, min(10.0, float(v["score"])))
-                    except Exception:
-                        pass
-                    if str(v.get("cat", "")).lower() in ai_rank.CATS:
-                        m["ai_cat"] = str(v["cat"]).lower()
-                    if v.get("title"):
-                        m["ai_title"] = str(v["title"])[:60]
-                moments = sorted([m for m in moments if not m.get("boring")],
-                                 key=lambda m: -float(m.get("score", 0)))
-                print(f"vision: проверено {len(got)}/{len(cand)} кандидатов по кадрам")
-                shutil.rmtree(fdir, ignore_errors=True)
-                shutil.rmtree(os.path.join("work", "frames_cand"), ignore_errors=True)
-            else:
-                print("vision: плейлист недоступен — только текстовый вердикт")
+            vdur = dur or float(len(rms))
+            # обзор: шаг подбираем так, чтобы листов было <= 8 (лимит картинок)
+            ov_step = max(AI_FRAME_STEP_SEC, -(-int(vdur) // (8 * 48)))
+            idx = sv.overview_grid(times, ov_step)
+            sheets = sv.make_sheets(fdir, [times[k] for k in idx],
+                                    files=[f"f{k + 1:06d}.jpg" for k in idx])[:8]
+            cand = [m for m in moments][:AI_CANDIDATES]
+            # по 1 крупному кадру на кандидата: 8 листов + 12 кадров = 20 картинок
+            tiles = sv.frames_near(fdir, times,
+                                   [float(m["t"]) for m in cand],
+                                   os.path.join("work", "frames_cand"))[:12]
+            vres = ai_rank.vision_review(
+                sheets, tiles,
+                [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
+                  "title": m.get("ai_title") or ""} for i, m in enumerate(cand)],
+                login, title)
+            got = {int(v["i"]): v for v in (vres or [])
+                   if isinstance(v, dict) and v.get("i") is not None}
+            for i, m in enumerate(cand):
+                v = got.get(i) or {}
+                if "keep" in v:
+                    m["ai_keep"] = bool(v["keep"])
+                    if not m["ai_keep"]:
+                        m["boring"] = True
+                try:
+                    if v.get("score") is not None:
+                        m["ai_score10"] = max(0.0, min(10.0, float(v["score"])))
+                except Exception:
+                    pass
+                if str(v.get("cat", "")).lower() in ai_rank.CATS:
+                    m["ai_cat"] = str(v["cat"]).lower()
+                if v.get("title"):
+                    m["ai_title"] = str(v["title"])[:60]
+            moments = sorted([m for m in moments if not m.get("boring")],
+                             key=lambda m: -float(m.get("score", 0)))
+            print(f"vision: проверено {len(got)}/{len(cand)} кандидатов по кадрам")
+            _stage("зрение")
+            shutil.rmtree(fdir, ignore_errors=True)
+            shutil.rmtree(os.path.join("work", "frames_cand"), ignore_errors=True)
         except Exception as e:
             print(f"vision: пропущен ({e})")
 
@@ -374,9 +398,11 @@ def process_twitch_vod(url: str):
 
     clips = pick_clips(moments)
     print(f"Моментов отобрано: {len(clips)}")
+    _stage("вердикт нейросети")
     if not clips:
         return url   # обработан, просто без ярких моментов
     paths = cut_clips(url, clips)
+    _stage("нарезка")
     if paths:
         try:
             from vertical import verticalize
@@ -386,8 +412,10 @@ def process_twitch_vod(url: str):
     # whisper только по коротким клипам (в ~20 раз быстрее полной транскрипции)
     words = transcribe_clip_words(paths, clips)
     add_subtitles(paths, words, clips)
+    _stage("вертикализация+субтитры")
     publish_site(paths, clips, words, vid, url, login, title)
     send_clips(paths)
+    _stage("публикация")
     return url if paths else None
 
 def publish_site(paths: list, clips: list, words: list, vid: str | None,

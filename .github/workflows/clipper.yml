@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # полная история: state-коммиты делаются pull --rebase
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -38,6 +40,7 @@ jobs:
           TARGETS: ${{ github.event.inputs.targets }}
           GH_TOKEN: ${{ github.token }}
           CLIP_TIME_BUDGET_MIN: "25"
+          PYTHONUNBUFFERED: "1"   # логи в реальном времени (иначе буфер съедает вывод)
           # нейросеть: Gemini или Kimi (OpenRouter) — если заданы секреты;
           # без них работает бесплатная GitHub Models (без ключей и VPN)
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}

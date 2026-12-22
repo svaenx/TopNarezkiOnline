@@ -65,6 +65,32 @@ def sample_frames(playlist: str, duration: float, out_dir: str,
     return [i * step for i in range(len(files))]
 
 
+def read_stream(playlist: str, duration: float, frames_dir: str,
+                pcm_path: str, fine: int = FINE_STEP) -> list[float]:
+    """Одна последовательная вычитка низкого качества: кадры сетки + PCM 16k.
+
+    Вместо отдельного скачивания аудио (~330МБ) и отдельного чтения кадров
+    (~1ГБ) — один проход ~410МБ, вдвое быстрее. Возвращает времена кадров;
+    файлы f000001.jpg... в frames_dir + PCM в pcm_path.
+    """
+    os.makedirs(frames_dir, exist_ok=True)
+    step = fine
+    if duration and duration / step > MAX_FRAMES:
+        step = max(fine, int(duration / MAX_FRAMES) + 1)
+    pat = os.path.join(frames_dir, "f%06d.jpg")
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-t", str(max(1, int(duration) + 5)), "-i", playlist,
+                    "-map", "0:v:0", "-vf", f"fps=1/{int(step)},scale=320:-2",
+                    "-q:v", "7", "-strict", "unofficial", "-pix_fmt", "yuvj420p",
+                    pat,
+                    "-map", "0:a:0", "-ac", "1", "-ar", "16000",
+                    "-f", "s16le", pcm_path],
+                   check=True, timeout=2400)
+    files = sorted(f for f in os.listdir(frames_dir) if f.endswith(".jpg"))
+    print(f"кадры+звук: {len(files)} кадров (шаг {step} c), один проход")
+    return [i * step for i in range(len(files))]
+
+
 def sample_frames_grid(playlist: str, duration: float, out_dir: str,
                        fine: int = FINE_STEP) -> list[float]:
     """Мелкая сетка кадров всего стрима (шаг ~15 c, для длинных стримов крупнее)."""
