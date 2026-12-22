@@ -27,6 +27,9 @@ REPO = os.environ.get("GITHUB_REPOSITORY", "svaenx/TopNarezkiOnline")
 TOKEN = os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or ""
 API = "https://api.github.com"
 RELEASE_TAG = "auto"
+# Карточки сайта играют/качают из ветки cdn через raw.githubusercontent.com
+# (CORS:* и inline-воспроизведение), а не из Releases (attachment + без CORS).
+RAW_BASE = f"https://raw.githubusercontent.com/{REPO}/cdn"
 KEEP_ASSETS = 60          # сколько последних клипов хранить в Release
 KEEP_IN_JSON = 40         # сколько карточек держать в clips.json
 NTFY_MAX_BYTES = 14 * 1024 * 1024   # безопасный размер вложения ntfy
@@ -170,8 +173,8 @@ def build_clip_entry(path: str, clip: dict, words: list, channel: str,
     return {
         "id": f"{created}_{channel}_{int(clip.get('start', 0))}",
         "file": name,
-        "url": url or "",
-        "thumb": make_thumb(path, dur),
+        "url": f"{RAW_BASE}/clips/{name}",
+        "thumb": f"{RAW_BASE}/thumbs/{name.replace('.mp4', '.jpg')}",
         "size": size,
         "duration": round(dur, 1),
         "channel": channel,

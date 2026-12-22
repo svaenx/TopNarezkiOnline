@@ -27,7 +27,7 @@ def cut_clips(vod_url: str, clips: list[dict], out_dir: str = "clips") -> list[s
     for i, c in enumerate(clips, 1):
         out = os.path.join(out_dir, f"clip_{i:02d}_{int(c['start'])}s.mp4")
         section = f"*{fmt(c['start'])}-{fmt(c['end'])}"
-        args = ["-f", "bv*[height<=720]+ba/b[height<=720]",
+        args = ["-f", "bv*[height<=1080]+ba/b[height<=1080]",
                 "--download-sections", section,
                 "--force-keyframes-at-cuts",
                 "--merge-output-format", "mp4",

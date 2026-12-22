@@ -5,24 +5,29 @@
 # Список можно также править в subscriptions.json (сайт умеет его менять) —
 # watcher объединяет оба источника.
 STREAMERS = [
-    "https://www.twitch.tv/honeymad",
+    # Топ российских Twitch-каналов по среднему онлайну (twitchtracker.com,
+    # декабрь 2026) + mafanyaking. Порядок = приоритет нарезки.
+    "https://www.twitch.tv/buster",
     "https://www.twitch.tv/strogo",
-    "https://www.twitch.tv/recrent",
-    "https://www.twitch.tv/t2x2",
+    "https://www.twitch.tv/evelone2004",
+    "https://www.twitch.tv/nix",
+    "https://www.twitch.tv/mafanyaking",
+    "https://www.twitch.tv/anarabdullaev",
+    "https://www.twitch.tv/dangerlyoha",
+    "https://www.twitch.tv/deepins02",
+    "https://www.twitch.tv/shadowkekw",
+    "https://www.twitch.tv/ramzes",
+    "https://www.twitch.tv/bysl4m",
+    "https://www.twitch.tv/ravshann",
+    "https://www.twitch.tv/solo",
+    "https://www.twitch.tv/stariy_bog",
     "https://www.twitch.tv/bratishkinoff",
+    "https://www.twitch.tv/t2x2",
+    "https://www.twitch.tv/egorkreed",
     "https://www.twitch.tv/skywhywalker",
-    "https://www.twitch.tv/leb1ga",
-    "https://www.twitch.tv/sasavot",
-    "https://www.twitch.tv/dmitry_lixxx",
-    "https://www.twitch.tv/blackufa",
-    "https://www.twitch.tv/leva2k",
     "https://www.twitch.tv/melharucos",
-    "https://www.twitch.tv/zloyn",
-    "https://www.twitch.tv/chopperinho",
-    "https://www.twitch.tv/dunduk",
-    "https://www.twitch.tv/alohadancetv",
-    "https://www.twitch.tv/shiishak",
-    "https://www.twitch.tv/ghostik",
+    "https://www.twitch.tv/honeymad",
+    "https://www.twitch.tv/sasavot",
 ]
 
 # Слова/эмоуты в чате, усиливающие "вес" момента

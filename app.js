@@ -823,10 +823,64 @@
     });
   }
 
-  function downloadClip(clip, btn) {
-    // GitHub-режим: файл лежит в Releases — открываем прямую ссылку
-    // (GitHub отдаёт файл с «attachment», телефон сохраняет его в загрузки).
-    if (clip.gh && clip.url) {
+  // Качаем клип с CDN (raw.githubusercontent — CORS разрешён) с прогрессом
+  function ghFetchBlob(url, onProgress) {
+    return fetch(url, { cache: "no-store" }).then(function (res) {
+      if (!res.ok) throw new Error("HTTP " + res.status);
+      if (!res.body || !res.body.getReader) return res.blob();
+      var total = Number(res.headers.get("Content-Length") || 0);
+      var reader = res.body.getReader();
+      var chunks = [], got = 0;
+      function step(r) {
+        if (r.done) return null;
+        chunks.push(r.value);
+        got += r.value.length;
+        if (onProgress) onProgress(got, total);
+        return reader.read().then(step);
+      }
+      return reader.read().then(step).then(function () {
+        return new Blob(chunks, { type: "video/mp4" });
+      });
+    });
+  }
+
+  // Скачивание в GitHub-режиме: блоб -> системный шаринг (iPhone: «Сохранить
+  // видео» в галерею, CapCut, TikTok) или сохранение файла на десктопе.
+  function ghShareOrSave(clip, btn) {
+    var label = btn && btn.querySelector ? btn.querySelector("span:last-child") : null;
+    var prog = btn && btn.querySelector ? btn.querySelector(".prog") : null;
+    if (btn && btn.disabled !== undefined) btn.disabled = true;
+    if (label) label.textContent = "Качаю…";
+    ghFetchBlob(clip.url, function (got, total) {
+      if (label) {
+        label.textContent = total
+          ? "Качаю… " + Math.min(99, Math.round(100 * got / total)) + "%"
+          : "Качаю… " + Math.round(got / 1048576) + " МБ";
+      }
+      if (prog && total) prog.style.width = Math.min(100, got / total * 100).toFixed(1) + "%";
+    }).then(function (blob) {
+      if (btn && btn.disabled !== undefined) btn.disabled = false;
+      if (label) label.textContent = "Скачать";
+      var file = null;
+      try {
+        file = new File([blob], clip.file || "clip.mp4", { type: "video/mp4" });
+      } catch (e) {}
+      var canShare = file && navigator.canShare && navigator.canShare({ files: [file] });
+      if (canShare) {
+        navigator.share({ files: [file], title: clip.file || "Клип" })
+          .then(function () { finishDownload(clip, blob); })
+          .catch(function (err) {
+            if (err && err.name !== "AbortError") saveBlob(blob, clip.file || "clip.mp4");
+            finishDownload(clip, blob);
+          });
+      } else {
+        saveBlob(blob, clip.file || "clip.mp4");
+        finishDownload(clip, blob);
+      }
+    }).catch(function () {
+      if (btn && btn.disabled !== undefined) btn.disabled = false;
+      if (label) label.textContent = "Скачать";
+      // Фолбэк: прямая ссылка — Safari сохранит файл в «Файлы»
       var a = document.createElement("a");
       a.href = clip.url;
       a.download = clip.file || "";
@@ -835,6 +889,13 @@
       a.click();
       setTimeout(function () { a.remove(); }, 1500);
       finishDownload(clip);
+    });
+  }
+
+  function downloadClip(clip, btn) {
+    // GitHub-режим: качаем с CDN в блоб -> шаринг/сохранение
+    if (clip.gh && clip.url) {
+      ghShareOrSave(clip, btn);
       return;
     }
     if (!state.server) { openSettings(); return; }
@@ -925,8 +986,9 @@
     }
     if (item.gh && item.url) {
       player.urlSrc = item.url;
+      player.id = item.id;
       el.playerVideo.src = item.url;
-      el.playerNote.textContent = "Видео из GitHub (Releases) — если не заиграет, через мгновение кэширую сюда";
+      el.playerNote.textContent = "Играет с CDN — если тормозит, через мгновение закэширую на телефон";
       el.playerDl.hidden = false;
       return;
     }
@@ -944,7 +1006,12 @@
 
   // Смотреть ДО скачивания: тап по превью открывает плеер с видео из Releases
   function openPlayerForClip(clip) {
-    if (clip.gh && clip.url) { openPlayer(clip, null); return; }
+    if (clip.gh && clip.url) {
+      idbGet(clip.id).then(function (rec) {
+        openPlayer(clip, rec && rec.blob ? rec : null);
+      });
+      return;
+    }
     if (state.server && !httpsPageHttpServer(state.server)) {
       openPlayer(clip, null);
       return;
@@ -979,8 +1046,15 @@
       if (player.url) URL.revokeObjectURL(player.url);
       player.url = URL.createObjectURL(blob);
       el.playerVideo.src = player.url;
-      el.playerNote.textContent = "Видео в кэше браузера — играет даже без сети";
+      el.playerNote.textContent = "Видео в кэше телефона — играет даже без сети";
       try { el.playerVideo.play().catch(function () {}); } catch (e) {}
+      // тихо кладём офлайн-копию: следующий просмотр — мгновенно и без сети
+      if (player.id && blob.size <= OFFLINE_CAP) {
+        idbPut({
+          id: player.id, file: player.file, size: blob.size, ts: Date.now(),
+          channel: "", platform: "", blob: blob
+        }).then(updateBadge);
+      }
     }).catch(function () {
       player.blobBusy = false;
       if (!el.player.hidden) {

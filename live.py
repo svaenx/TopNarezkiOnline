@@ -38,6 +38,12 @@ def process_live(channel_url: str) -> list[str]:
     paths = cut_file_clips(path, clips)
     try:
         from main import add_subtitles, send_clips
+        try:
+            from vertical import verticalize
+            from chat_analyzer import channel_login as _vl
+            paths = verticalize(paths, _vl(channel_url) or "", "")
+        except Exception as e:
+            print(f"Live vertical: {e}")
         add_subtitles(paths, words, clips)
         try:
             from chat_analyzer import channel_login as _cl

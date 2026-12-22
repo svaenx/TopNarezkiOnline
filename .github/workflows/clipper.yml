@@ -38,6 +38,12 @@ jobs:
           else
             python watcher.py
           fi
+      - name: Залить клипы и превью в ветку cdn (raw = CORS-CDN для сайта)
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          python push_cdn.py || echo "cdn: пропущено"
       - name: Запомнить обработанные VODы и опубликованные клипы
         if: always()
         run: |

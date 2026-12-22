@@ -196,6 +196,12 @@ def process_twitch_vod(url: str):
     if not clips:
         return url   # обработан, просто без ярких моментов
     paths = cut_clips(url, clips)
+    if paths:
+        try:
+            from vertical import verticalize
+            paths = verticalize(paths, login, title)
+        except Exception as e:
+            print(f"vertical: пропущен ({e})")
     add_subtitles(paths, words, clips)
     publish_site(paths, clips, words, vid, url)
     send_clips(paths)
