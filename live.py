@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
 """Live-режим: хвосты прямых эфиров.
 
-record_tail(): докачивает последние минуты эфира из HLS-плейлиста Twitch
-(плейлист держит ~10-15 минут истории сегментов) — это основа «быстрого
-цикла»: клип выходит каждые ~15 минут, НЕ дожидаясь конца стрима.
+record_edge(): пишет ЖИВОЙ КРАЙ эфира заданное число секунд. HLS-история
+Twitch зажата до ~6 c (плейлист пересоздаётся у live-edge), поэтому
+«докачать назад» невозможно — клипы выходят с задержкой ~12 мин, зато
+без пропусков и без авторизации.
+
+record_tail(): старая попытка докачки из истории — оставлена, но история
+больше не отдаётся, путь не используется.
 
 record_live()/process_live(): старый путь «записать 30 минут в реальном
 времени» — оставлен для ручных запусков с указанием канала.
@@ -70,6 +74,30 @@ def _as_url(target: str) -> str:
     if t.startswith("http://") or t.startswith("https://"):
         return t
     return f"https://twitch.tv/{t}"
+
+
+def record_edge(channel_url: str, want_sec: float) -> str | None:
+    """Записывает want_sec секунд от ЖИВОГО КРАЯ эфира (HLS-история Twitch
+    теперь ~6 c — писать можно только «вперёд»). Возвращает путь mp4 или None."""
+    master = stream_url(_as_url(channel_url))
+    if not master:
+        print("live: поток не получен")
+        return None
+    want = max(60.0, min(float(want_sec), 16 * 60.0))
+    os.makedirs(WORK, exist_ok=True)
+    path = os.path.join(WORK, "live_tail.mp4")
+    print(f"live: записываю {want / 60:.1f} мин с live-edge...")
+    try:
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-i", master, "-t", str(int(want) + 10),
+                        "-c", "copy", "-y", path],
+                       timeout=int(want) + 180)
+    except subprocess.TimeoutExpired:
+        print("live: запись по таймауту (берём что есть)")
+    if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
+        return path
+    print("live: запись не удалась")
+    return None
 
 
 def record_tail(channel_url: str, want_sec: float) -> str | None:

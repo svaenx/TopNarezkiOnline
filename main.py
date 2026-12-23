@@ -481,7 +481,10 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
 
     print(f"=== Хвост эфира {login}: {int(from_sec) // 60}:{int(from_sec) % 60:02d}"
           f"-{int(to_sec) // 60}:{int(to_sec) % 60:02d} от начала стрима ===")
-    path = _live.record_tail(login, max(90.0, float(to_sec) - float(from_sec)))
+    # HLS-история Twitch зажата до live-edge (~6 c) — «назад» не докачать,
+    # поэтому пишем вперёд to_sec-from_sec секунд; конец файла = to_sec,
+    # маркеры зрителей и дедуп-логика мапятся без изменений.
+    path = _live.record_edge(login, max(90.0, float(to_sec) - float(from_sec)))
     if not path:
         return 0
     try:
