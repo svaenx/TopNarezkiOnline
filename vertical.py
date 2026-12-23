@@ -42,6 +42,9 @@ EMA_KEEP = 0.82                         # вес прошлой позиции (
 HOLD_NO_FACE = 10.0                     # сколько секунд держать позицию без лица
 GLIDE_BACK = 15.0                       # секунд плавного возврата к центру
 RATE_PX_PER_SEC = 0.55                  # макс. скорость кадра (доли crop_w в сек)
+TOP_CUT_FRAC = 0.08                     # срезать верх исходного кадра: там живут
+#                                оверлеи стрима (алерты, кнопки «жми и вступай»),
+#                                которые висели в вертикальном клипе «лишним текстом»
 
 
 def _probe(path):
@@ -341,7 +344,10 @@ def make_vertical(src: str, channel: str = "", title: str = "",
     if not w or not h:
         return src
     out = out or (src[:-4] + ".v.mp4" if src.lower().endswith(".mp4") else src + ".v.mp4")
-    crop_w = min(int(round(h * 9 / 16)), w)
+    # верхний срез: убираем полосу с оверлеями стрима, остальное — 9:16
+    crop_h = max(int(h * (1 - TOP_CUT_FRAC)), h * 3 // 4)
+    crop_w = min(int(round(crop_h * 9 / 16)), w)
+    top = h - crop_h
 
     tmp_dir = os.path.dirname(out)
     os.makedirs(tmp_dir, exist_ok=True)
@@ -371,7 +377,7 @@ def make_vertical(src: str, channel: str = "", title: str = "",
                     f.write(f"{t:.2f} crop x {x};\n")
 
     pre = f"sendcmd=f={cmds_csv}," if cmds_csv else ""
-    fc = (f"[0:v]{pre}crop=w={crop_w}:h={h}:x={int((w - crop_w) / 2)}:y=0,"
+    fc = (f"[0:v]{pre}crop=w={crop_w}:h={crop_h}:x={int((w - crop_w) / 2)}:y={top},"
           f"scale={TARGET_W}:{TARGET_H}:flags=lanczos[base]")
     if banner:
         fc += f";[1:v]format=rgba[ban];[base][ban]overlay=(W-w)/2:{BANNER_Y}[v]"

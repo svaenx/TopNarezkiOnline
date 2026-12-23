@@ -56,6 +56,7 @@ LAST_ENGINE = None  # имя провайдера, если нейросеть �
 # считаем в state.json -> переживает между прогонами; лимит чуть меньше 50,
 # чтобы оставить запас на ручные проверки.
 AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "46"))
+_OR_FREE_DAILY = int(os.environ.get("OR_FREE_DAILY", "50"))  # лимит free-тарифа OpenRouter
 _STATE_FILE = "state.json"
 
 
@@ -69,17 +70,44 @@ def _budget_read() -> dict:
     return {"date": "", "used": 0}
 
 
+def _or_usage_daily(key: str) -> int | None:
+    """Реальный расход ключа за сегодня по данным самого OpenRouter (/auth/key).
+
+    Счётчик в state.json теряется, если прогон убит до коммита состояния
+    (concurrency отменяет запуски в очереди) — API даёт истину."""
+    try:
+        r = requests.get("https://openrouter.ai/api/v1/auth/key",
+                         headers={"Authorization": f"Bearer {key}"}, timeout=15)
+        if r.status_code < 400:
+            d = (r.json() or {}).get("data") or {}
+            return int(d.get("usage_daily") or 0)
+    except Exception:
+        pass
+    return None
+
+
 def budget_left() -> int:
-    """Сколько бесплатных запросов OpenRouter осталось сегодня (UTC-день)."""
+    """Сколько бесплатных запросов OpenRouter осталось сегодня (UTC-день).
+
+    Берём минимум из двух счётчиков: свой в state.json (без сети) и реальный
+    расход ключа по API — если state потерялся, спасёт API-сверка."""
     b = _budget_read()
     today = time.strftime("%Y-%m-%d", time.gmtime())
     if b.get("date") != today:
-        return AI_DAILY_LIMIT
-    try:
-        used = int(b.get("used") or 0)
-    except Exception:
-        used = 0
-    return max(0, AI_DAILY_LIMIT - used)
+        state_left = AI_DAILY_LIMIT
+    else:
+        try:
+            used = int(b.get("used") or 0)
+        except Exception:
+            used = 0
+        state_left = max(0, AI_DAILY_LIMIT - used)
+    ork = os.environ.get("OPENROUTER_API_KEY", "").strip()
+    if not ork:
+        return state_left
+    real = _or_usage_daily(ork)
+    if real is None:
+        return state_left
+    return min(state_left, max(0, _OR_FREE_DAILY - real))
 
 
 def budget_spend(n: int = 1) -> None:
