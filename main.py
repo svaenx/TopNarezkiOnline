@@ -575,12 +575,47 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
     return len(paths)
 
 
+def _tail_now(url: str) -> int:
+    """Быстрый хвост «прямо сейчас»: последние ~LIVE_TAIL_MIN минут эфира.
+
+    Дублирует окно watcher'а, но не зависит от его state — для ручных
+    запусков и деградаций GQL. Возвращает число опубликованных клипов."""
+    import time as _t
+    from datetime import datetime
+    import requests as _rq
+    from chat_analyzer import GQL_URL, _headers, channel_login
+    from config import LIVE_TAIL_MIN
+    login = channel_login(url)
+    if not login:
+        print("Не понял канал:", url)
+        return 0
+    st = {}
+    try:
+        q = '{ user(login: "%s") { stream { createdAt title } } }' % login
+        r = _rq.post(GQL_URL, json={"query": q}, headers=_headers(), timeout=20)
+        st = ((r.json().get("data") or {}).get("user") or {}).get("stream") or {}
+    except Exception as e:
+        print(f"GQL createdAt: {e}")
+        return 0
+    try:
+        ts = datetime.fromisoformat(
+            str(st.get("createdAt") or "").replace("Z", "+00:00")).timestamp()
+    except Exception:
+        print("GQL: не понял время начала эфира")
+        return 0
+    edge = max(180.0, (_t.time() - ts) - 45.0)      # отступ от live-edge
+    start = max(0.0, edge - LIVE_TAIL_MIN * 60.0)
+    if edge - start < 150:
+        print("Эфир только начался — хвост подождёт следующего прогона")
+        return 0
+    return process_live_tail(login, str(st.get("title") or ""), start, edge)
+
+
 def process_twitch_channel(url: str, skip_vods: tuple = ()):
     """Обрабатывает канал: live-хвост или первый необработанный VOD.
 
     Возвращает ссылку обработанного VODа (для дедупликации) или None.
     """
-    from live import process_live
     from chat_analyzer import channel_login, is_too_small
     login = channel_login(url)
     if not login:
@@ -591,8 +626,14 @@ def process_twitch_channel(url: str, skip_vods: tuple = ()):
         print(f"{login}: онлайн меньше {MIN_VIEWERS} — канал пропущен")
         return None
     if live_url(url):
-        print("В эфире! Live-режим.")
-        process_live(url)
+        # БЫСТРЫЙ хвост (~12 мин) вместо старой 30-минутной записи в реальном
+        # времени: та растягивала прогон до ~80 минут и шла мимо нейросети.
+        # process_live остаётся только для ручных экспериментов.
+        print("В эфире! Быстрый хвост эфира (нейросеть смотрит кадры).")
+        try:
+            _tail_now(url)
+        except Exception as e:
+            print(f"быстрый хвост не удался ({e}) — канал пропущен")
         return None
     vods = latest_twitch_vods(url)
     print(f"Найдено стримов: {len(vods)}")

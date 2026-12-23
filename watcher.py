@@ -21,6 +21,7 @@ import requests
 from config import (STREAMERS, LIVE_TAIL_MIN, LIVE_MIN_VIEWERS, LIVE_MAX_PER_RUN)
 from main import process_twitch_channel, process_live_tail
 from chat_analyzer import GQL_URL, _headers, channel_login
+from downloader import live_url
 
 STATE_FILE = "state.json"
 KEEP_DONE = 300   # сколько последних обработанных VODов помнить
@@ -80,19 +81,28 @@ def live_status(logins: list) -> dict:
     parts = [f'u{i}: user(login: "{lg}") {{ login stream {{ viewers createdAt title }} }}'
              for i, lg in enumerate(logins)]
     q = "{" + " ".join(parts) + "}"
-    try:
-        r = requests.post(GQL_URL, json={"query": q}, headers=_headers(), timeout=20)
-        data = (r.json().get("data") or {})
-    except Exception as e:
-        print(f"GQL live-статус: {e}")
-        return {}
     out = {}
-    for i, lg in enumerate(logins):
-        st = ((data.get(f"u{i}") or {}).get("stream"))
-        if st:
-            out[lg] = {"viewers": int(st.get("viewers") or 0),
-                       "started_at": str(st.get("createdAt") or ""),
-                       "title": str(st.get("title") or "")}
+    for attempt in (1, 2):
+        try:
+            r = requests.post(GQL_URL, json={"query": q}, headers=_headers(), timeout=20)
+            data = (r.json().get("data") or {})
+        except Exception as e:
+            print(f"GQL live-статус: {e}")
+            data = {}
+        for i, lg in enumerate(logins):
+            st = ((data.get(f"u{i}") or {}).get("stream"))
+            if st:
+                out[lg] = {"viewers": int(st.get("viewers") or 0),
+                           "started_at": str(st.get("createdAt") or ""),
+                           "title": str(st.get("title") or "")}
+        if out:
+            return out
+        if attempt == 1:
+            # тихий пустой ответ Twitch (бывает при троттлинге GQL): раньше он
+# молча уводил прогон в старый 30-минутный путь — теперь повторяем
+            print("GQL live-статус: пустой ответ, повтор через 5 c...")
+            time.sleep(5)
+    print("GQL live-статус: Twitch дважды не ответил — эфиры считаем неизвестными")
     return out
 
 
@@ -150,13 +160,16 @@ def process_live_channels(live: dict, logins: list, st: dict, started: float) ->
 def backfill_vods(channels: list, st: dict, started: float) -> int:
     """Догон VODов: один необработанный VOD за прогон (укладывается в цикл)."""
     live = live_status([channel_login(c) for c in channels])
+    # деградация: GQL не ответил — точечная проверка каждого канала, иначе
+# живой канал уходил в старый 30-минутный путь записи
+    degraded = not live
     done = st.setdefault("done", [])
     for ch in channels:
         login = channel_login(ch)
         if not login:
             continue
-        if login in live:
-            print(f"{login}: сейчас в эфире — VOD догоним после стрима")
+        if login in live or (degraded and live_url(ch)):
+            print(f"{login}: сейчас в эфире — хвост заберёт быстрый цикл")
             continue
         try:
             vod = process_twitch_channel(ch, skip_vods=tuple(done))
