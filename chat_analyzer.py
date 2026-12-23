@@ -18,10 +18,10 @@ Q_COMMENTS = """query Comments($videoID: ID!, $cursor: Cursor) {
     pageInfo { hasNextPage } } } }"""
 
 Q_VIEWERS = """query StreamMeta($login: String!) {
-  user(login: $login) { stream { viewers } } }"""
+  user(login: $login) { stream { viewersCount } } }"""
 
 Q_STREAM = """query StreamMeta($login: String!) {
-  user(login: $login) { stream { viewers title } } }"""
+  user(login: $login) { stream { viewersCount title } } }"""
 
 Q_VOD = """query VodMeta($videoID: ID!) {
   video(id: $videoID) { title lengthSeconds owner { login } } }"""
@@ -93,7 +93,7 @@ def stream_viewers(login: str) -> int | None:
             json={"query": Q_VIEWERS, "variables": {"login": login}},
             headers=_headers(), timeout=15)
         st = ((r.json().get("data") or {}).get("user") or {}).get("stream")
-        return int(st["viewers"]) if st else None
+        return int(st["viewersCount"]) if st else None
     except Exception:
         return None
 
@@ -106,7 +106,7 @@ def stream_meta(login: str) -> dict | None:
         st = ((r.json().get("data") or {}).get("user") or {}).get("stream")
         if not st:
             return {"live": False, "viewers": 0, "title": ""}
-        return {"live": True, "viewers": int(st.get("viewers") or 0),
+        return {"live": True, "viewers": int(st.get("viewersCount") or 0),
                 "title": str(st.get("title") or "")}
     except Exception:
         return None

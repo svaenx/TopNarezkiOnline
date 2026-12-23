@@ -78,31 +78,37 @@ def live_status(logins: list) -> dict:
     logins = [l for l in logins if l]
     if not logins:
         return {}
-    parts = [f'u{i}: user(login: "{lg}") {{ login stream {{ viewers createdAt title }} }}'
-             for i, lg in enumerate(logins)]
-    q = "{" + " ".join(parts) + "}"
     out = {}
-    for attempt in (1, 2):
-        try:
-            r = requests.post(GQL_URL, json={"query": q}, headers=_headers(), timeout=20)
-            data = (r.json().get("data") or {})
-        except Exception as e:
-            print(f"GQL live-статус: {e}")
-            data = {}
-        for i, lg in enumerate(logins):
-            st = ((data.get(f"u{i}") or {}).get("stream"))
-            if st:
-                out[lg] = {"viewers": int(st.get("viewers") or 0),
-                           "started_at": str(st.get("createdAt") or ""),
-                           "title": str(st.get("title") or "")}
-        if out:
-            return out
-        if attempt == 1:
-            # тихий пустой ответ Twitch (бывает при троттлинге GQL): раньше он
-# молча уводил прогон в старый 30-минутный путь — теперь повторяем
-            print("GQL live-статус: пустой ответ, повтор через 5 c...")
-            time.sleep(5)
-    print("GQL live-статус: Twitch дважды не ответил — эфиры считаем неизвестными")
+    # ЖЕЛЕЗО Twitch GQL: не больше 15 корневых алиасов на запрос. Батч из 25
+    # получал HTTP 400, тело ошибки парсилось как пустые данные — и прогон
+    # молча уходил в старый 30-минутный путь. Режем на чанки по 15.
+    for cs in range(0, len(logins), 15):
+        chunk = logins[cs:cs + 15]
+        parts = [f'u{i}: user(login: "{lg}") {{ login stream {{ viewersCount createdAt title }} }}'
+                 for i, lg in enumerate(chunk)]
+        q = "{" + " ".join(parts) + "}"
+        for attempt in (1, 2):
+            try:
+                r = requests.post(GQL_URL, json={"query": q}, headers=_headers(),
+                                  timeout=20)
+                r.raise_for_status()
+                data = (r.json().get("data") or {})
+            except Exception as e:
+                print(f"GQL live-статус: {e}")
+                data = {}
+            for i, lg in enumerate(chunk):
+                st = ((data.get(f"u{i}") or {}).get("stream"))
+                if st:
+                    out[lg] = {"viewers": int(st.get("viewersCount") or 0),
+                               "started_at": str(st.get("createdAt") or ""),
+                               "title": str(st.get("title") or "")}
+            if data:
+                break
+            if attempt == 1:
+                print("GQL live-статус: пустой ответ, повтор через 5 c...")
+                time.sleep(5)
+    if not out:
+        print("GQL live-статус: Twitch не ответил — эфиры считаем неизвестными")
     return out
 
 
