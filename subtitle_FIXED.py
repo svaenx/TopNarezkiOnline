@@ -144,14 +144,23 @@ def _merge_segment_into_list(segs: list, start: float, end: float, text: str, ca
     segs.append(type("Seg", (), {"start": start, "end": end, "text": text})())
 
 
-def _flush_small_gaps(segs, min_gap: float = 0.12) -> None:
+def _word_count(text: str) -> int:
+    return len([w for w in re.split(r"\s+", (text or "").strip()) if w])
+
+
+def _flush_small_gaps(segs, min_gap: float = 0.12, max_words: int = 4) -> None:
+    """Склейка соседних реплик с крошечной паузой. ВАЖНО: не длиннее max_words
+    слов — иначе в слитной речи 3-словные реплики сливаются в огромный
+    абзац, закрывающий пол-экрана (такой баг был на примере пользователя)."""
     if not segs:
         return
     out = [segs[0]]
     for seg in segs[1:]:
         prev = out[-1]
         gap = float(seg.start) - float(prev.end)
-        if 0 <= gap < min_gap:
+        if (0 <= gap < min_gap
+                and _word_count(prev.text) < max_words
+                and _word_count(prev.text) + _word_count(seg.text) <= max_words):
             prev.end = max(float(prev.end), float(seg.end))
             prev_text = (getattr(prev, "text", "") or "").rstrip()
             seg_text = (getattr(seg, "text", "") or "").lstrip()
@@ -162,7 +171,7 @@ def _flush_small_gaps(segs, min_gap: float = 0.12) -> None:
     segs[:] = out
 
 
-def _remove_micro_intervals(segs, min_dur: float = 0.18) -> None:
+def _remove_micro_intervals(segs, min_dur: float = 0.18, max_words: int = 5) -> None:
     if not segs:
         return
     out = []
@@ -171,10 +180,13 @@ def _remove_micro_intervals(segs, min_dur: float = 0.18) -> None:
             dur = float(seg.end) - float(seg.start)
         except Exception:
             dur = 0.0
-        if dur < min_dur and out:
+        if (dur < min_dur and out
+                and _word_count(out[-1].text) + _word_count(seg.text) <= max_words):
             prev = out[-1]
             gap = float(seg.start) - float(prev.end)
-            if -0.25 <= gap <= 0.25:
+            # 0 <= gap: перекрывающиеся интервалы НЕ склеиваем — они дают
+            # наложенные события ASS и «стопку» субтитров на пол-экрана
+            if 0 <= gap <= 0.25:
                 prev.end = max(float(prev.end), float(seg.end))
                 prev_text = (getattr(prev, "text", "") or "").rstrip()
                 seg_text = (getattr(seg, "text", "") or "").lstrip()
@@ -422,17 +434,25 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
     event_lines = []
+    # собираем пособытийно (по слову) и УБИРАЕМ перекрытия: если конец события
+    # вылезает за начало следующего, libass рисует их стопкой — гигантский
+    # блок субтитров (баг из примера пользователя)
+    word_events = []
     for seg_start, seg_end, shown_words, word_starts in events:
-        cursor = seg_start
         for i, (a, w) in enumerate(word_starts):
             b = word_starts[i + 1][0] if i + 1 < len(word_starts) else seg_end
             b = min(b, a + max_word_ms / 1000.0)
-            dur_cs = max(2, int(round((b - a) * 100)))
-            pre = "".join("{\\k0}" + ww + " " for ww in shown_words[:i])
-            cur = "{\\k" + str(dur_cs) + "}" + w + " "
-            post = " ".join(shown_words[i + 1:])
-            text = (extra_shields or "") + pre + cur + post
-            event_lines.append(f"Dialogue: 0,{_to_ass_time(a)},{_to_ass_time(b)},{style_name},,0,0,0,,{text}")
+            word_events.append((a, b, shown_words, i))
+    word_events.sort(key=lambda e: (e[0], e[1]))
+    for j, (a, b, shown_words, i) in enumerate(word_events):
+        if j + 1 < len(word_events) and b > word_events[j + 1][0]:
+            b = word_events[j + 1][0]
+        dur_cs = max(2, int(round((b - a) * 100)))
+        pre = "".join("{\\k0}" + ww + " " for ww in shown_words[:i])
+        cur = "{\\k" + str(dur_cs) + "}" + shown_words[i] + " "
+        post = " ".join(shown_words[i + 1:])
+        text = (extra_shields or "") + pre + cur + post
+        event_lines.append(f"Dialogue: 0,{_to_ass_time(a)},{_to_ass_time(b)},{style_name},,0,0,0,,{text}")
     ass = header + "\n".join(event_lines) + "\n"
     with open(out_path, "w", encoding="utf-8") as f:
         f.write(ass)
