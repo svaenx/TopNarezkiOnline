@@ -274,6 +274,8 @@ def apply_ai(moments: list, wins: list, login: str, title: str,
                                 "ai_title": x.get("title") or "",
                                 "ai_tags": x.get("tags") or [],
                                 "ai_score10": float(x.get("score10") or 5),
+                                **({"ai_sin": float(x["sin"])} if x.get("sin") else {}),
+                                **({"ai_sout": float(x["sout"])} if x.get("sout") else {}),
                                 "ai_keep": True})
         moments = sorted(moments, key=lambda m: -float(m.get("score", 0)))
         print(f"Нейро-фильтр: {n_before} -> {len(moments)} моментов "

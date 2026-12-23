@@ -32,13 +32,23 @@ Q_LIVE_BATCH = ""  # строится в live_status()
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
-            return json.load(open(STATE_FILE))
+            st = json.load(open(STATE_FILE))
+            if isinstance(st, dict):
+                st.setdefault("ai_budget", {"date": "", "used": 0})
+                return st
         except Exception:
             pass
-    return {"done": []}
+    return {"done": [], "ai_budget": {"date": "", "used": 0}}
 
 
 def save_state(st):
+    # НЕ затирать ai_budget, который ai_rank обновил посреди прогона
+    try:
+        cur = json.load(open(STATE_FILE))
+        if isinstance(cur, dict) and isinstance(cur.get("ai_budget"), dict):
+            st["ai_budget"] = cur["ai_budget"]
+    except Exception:
+        pass
     json.dump(st, open(STATE_FILE, "w"), ensure_ascii=False)
 
 

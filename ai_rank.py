@@ -15,16 +15,23 @@ keep, оценка 0-10, цепляющее русское название и �
 выбрать до 3 моментов прямо с карты (extra), которых нет среди кандидатов.
 
 Провайдеры (первый доступный побеждает, перебор до первого успеха):
-1. GEMINI_API_KEY      — Google AI Studio, бесплатный ключ (aistudio.google.com),
-                         gemini-2.0-flash: ~1500 запросов/день, зрение + 1M контекст.
-2. OPENROUTER_API_KEY  — Kimi K2:free (текст) + gemini-2.0-flash-exp:free (зрение).
-3. Pollinations        — без ключей (text.pollinations.ai), только текст;
-                         у них бывают битые алиасы и лимит 1 ответ/45 c — если
-                         починят, заработает сам, без ключей и VPN.
+1. Pollinations        — без ключей (text.pollinations.ai), только текст; идёт
+                         ПЕРВЫМ, чтобы беречь дневную квоту OpenRouter для зрения.
+2. OPENROUTER_API_KEY  — бесплатный тариф (50 запросов/день на весь ключ):
+   • текст:  openrouter/free (роутер на живые бесплатные модели) + алиасы;
+   • зрение: particle-ai/particle-1:free + алиасы (gemma-4-31b, nemotron-3.5-super-vl,
+     gemma-4-26b). Дневной лимит AI_DAILY_LIMIT считается в state.json
+     (ai_budget) — бюджет экономится под vision-вызовы (нейросеть СМОТРИТ).
+   • видео-файлы (mp4) на бесплатном тарифе ЗАКРЫТЫ (нужен баланс $1) —
+     смотрим КАДРЫ (раскадровка + крупные кадры кандидатов), это бесплатно.
+3. GEMINI_API_KEY      — Google AI Studio (если пользователь получит ключ):
+                         gemini-2.0-flash, зрение, свой лимит — тогда OpenRouter
+                         расходуется меньше.
 4. Без сети            — эвристика по ключевым словам (как раньше).
 
 Важно: GitHub Models (бесплатная нейросеть через GITHUB_TOKEN) GitHub закрыл
-30.07.2026 — больше не провайдер.
+30.07.2026 — больше не провайдер. Модель google/gemini-2.0-flash-exp:free и
+moonshotai/kimi-k2:free ушли из бесплатного списка OpenRouter — не использовать.
 
 Раннеры GitHub Actions не в России — все эндпоинты доступны напрямую, VPN не нужен.
 """
@@ -40,39 +47,96 @@ from config import (MOMENT_CATEGORIES, CATEGORY_WEIGHTS, BORING_WORDS,
                     TRIGGER_WORDS, AI_MIN_SCORE)
 
 CATS = list(MOMENT_CATEGORIES.keys()) + ["скучно"]
-_TIMEOUT = 90
+_TIMEOUT = 150          # reasoning-модели думают дольше обычных
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
               "gemini-2.0-flash:generateContent")
 LAST_ENGINE = None  # имя провайдера, если нейросеть реально ответила
 
+# --- дневной бюджет бесплатных запросов OpenRouter (50/день на весь ключ) ---
+# считаем в state.json -> переживает между прогонами; лимит чуть меньше 50,
+# чтобы оставить запас на ручные проверки.
+AI_DAILY_LIMIT = int(os.environ.get("AI_DAILY_LIMIT", "46"))
+_STATE_FILE = "state.json"
+
+
+def _budget_read() -> dict:
+    try:
+        b = (json.load(open(_STATE_FILE)) or {}).get("ai_budget")
+        if isinstance(b, dict):
+            return b
+    except Exception:
+        pass
+    return {"date": "", "used": 0}
+
+
+def budget_left() -> int:
+    """Сколько бесплатных запросов OpenRouter осталось сегодня (UTC-день)."""
+    b = _budget_read()
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if b.get("date") != today:
+        return AI_DAILY_LIMIT
+    try:
+        used = int(b.get("used") or 0)
+    except Exception:
+        used = 0
+    return max(0, AI_DAILY_LIMIT - used)
+
+
+def budget_spend(n: int = 1) -> None:
+    """Списать n успешных запросов (читаем-меняем-пишем state.json)."""
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    st = {}
+    try:
+        st = json.load(open(_STATE_FILE))
+    except Exception:
+        st = {}
+    b = st.get("ai_budget") if isinstance(st.get("ai_budget"), dict) else {}
+    if b.get("date") != today:
+        b = {"date": today, "used": 0}
+    try:
+        b["used"] = int(b.get("used") or 0) + int(n)
+    except Exception:
+        b["used"] = int(n)
+    st["ai_budget"] = b
+    try:
+        json.dump(st, open(_STATE_FILE, "w"), ensure_ascii=False)
+    except Exception:
+        pass
+
 # ---------- провайдеры ----------
+
+# бесплатные vision-модели OpenRouter (перебор алиасов: у бесплатных моделей
+# бывает rate-limit upstream — идём к следующей), проверены 2026-12-23
+_OR_VISION = ["particle-ai/particle-1:free", "google/gemma-4-31b-it:free",
+              "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-26b-a4b-it:free",
+              "openrouter/free"]
+_OR_TEXT = ["openrouter/free", "z-ai/glm-5.3:free",
+            "nvidia/nemotron-3-ultra-550b-a55b:free"]
+
 
 def _providers() -> list:
     gem = os.environ.get("GEMINI_API_KEY", "").strip()
     ork = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    gh = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip()
     out = []
-    if gem:
-        out.append({"name": "gemini", "kind": "gemini", "url": GEMINI_URL,
-                    "model": "gemini-2.0-flash", "key": gem, "vision": True})
-    if ork:
-        or_url = "https://openrouter.ai/api/v1/chat/completions"
-        out.append({"name": "openrouter", "kind": "openai", "url": or_url,
-                    "model": os.environ.get("OPENROUTER_MODEL",
-                                            "moonshotai/kimi-k2:free"),
-                    "key": ork, "vision": False})
-        out.append({"name": "openrouter-vision", "kind": "openai", "url": or_url,
-                    "model": os.environ.get("OPENROUTER_VISION_MODEL",
-                                            "google/gemini-2.0-flash-exp:free"),
-                    "key": ork, "vision": True})
-    if gh:
-        # GitHub Models закрыт GitHub'ом 30.07.2026 (эндпоинт отвечает заглушкой
-        # "OK") — токен не используем; оставлен комментарий для истории.
-        pass
+    # Pollinations первым: без квоты, бережём OpenRouter-бюджет под зрение
     out.append({"name": "pollinations", "kind": "openai",
                 "url": "https://text.pollinations.ai/openai",
                 "model": "openai-fast", "key": "", "vision": False,
                 "aliases": ["openai-fast", "openai", "gpt-4o-mini"]})
+    if ork and budget_left() > 0:
+        or_url = "https://openrouter.ai/api/v1/chat/completions"
+        out.append({"name": "openrouter", "kind": "openai", "url": or_url,
+                    "model": os.environ.get("OPENROUTER_MODEL", _OR_TEXT[0]),
+                    "aliases": _OR_TEXT,
+                    "key": ork, "vision": False})
+        out.append({"name": "openrouter-vision", "kind": "openai", "url": or_url,
+                    "model": os.environ.get("OPENROUTER_VISION_MODEL",
+                                            _OR_VISION[0]),
+                    "aliases": _OR_VISION,
+                    "key": ork, "vision": True})
+    if gem:
+        out.append({"name": "gemini", "kind": "gemini", "url": GEMINI_URL,
+                    "model": "gemini-2.0-flash", "key": gem, "vision": True})
     return out
 
 
@@ -147,6 +211,20 @@ def _norm_tags(tags) -> list:
     return out
 
 
+def _clamp(v, lo, hi, default):
+    try:
+        return float(min(hi, max(lo, float(v))))
+    except Exception:
+        return float(default)
+
+
+def _norm_sin_sout(x: dict) -> tuple:
+    """sin/sout из вердикта -> (сек до пика, сек после). Дефолты = текущее окно."""
+    sin = _clamp(x.get("sin"), 5, 90, 30.0) if x.get("sin") is not None else None
+    sout = _clamp(x.get("sout"), 10, 120, 40.0) if x.get("sout") is not None else None
+    return sin, sout
+
+
 def _norm_extras(extras: list, wins: list) -> list:
     """Extra-выборы нейросети с карты: чистые поля, до 3 шт, не дубли кандидатов."""
     out = []
@@ -164,7 +242,9 @@ def _norm_extras(extras: list, wins: list) -> list:
             s10 = max(0, min(10, int(float(x.get("score", 5)))))
         except Exception:
             s10 = 5
+        sin, sout = _norm_sin_sout(x)
         out.append({"t": t, "cat": cat or "чат", "score10": s10,
+                    "sin": sin, "sout": sout,
                     "title": str(x.get("title") or "")[:60],
                     "tags": _norm_tags(x.get("tags")), "keep": True})
         if len(out) >= 3:
@@ -185,13 +265,16 @@ PROMPT = """Ты главный редактор нарезок стримов. 
 (вкачка, фарм, тишина, рутина, афк) -> keep=false. score 0-10 — насколько
 момент смешной/яркий/хайповый. Для КАЖДОГО кандидата i верни cat (одна из
 {cats}), keep, score, title (цепляющее русское название до 45 символов, без
-кавычек), tags (2-4 хэштега на русском без решётки). Если на карте минута
-с большим chat/loud или clip=1, рядом с которой (±90 c) нет кандидата, добавь
-её в extra (не более 3): {{"t": сек, "cat": "...", "score": 0-10, "title": "...",
-"tags": ["..."]}}.
+кавычек), tags (2-4 хэштега на русском без решётки), sin (сколько СЕКУНД ДО
+пика начинается событие: 5-40 — клип должен начинаться с ЗАВЯЗКИ, а не с
+середины действия) и sout (сколько секунд ПОСЛЕ события длится развязка:
+10-60 — клип заканчивается, когда эмоции улеглись, а не обрывается на полуслове).
+Если на карте минута с большим chat/loud или clip=1, рядом с которой (±90 c)
+нет кандидата, добавь её в extra (не более 3): {{"t": сек, "cat": "...",
+"score": 0-10, "sin": 20, "sout": 30, "title": "...", "tags": ["..."]}}.
 Отвечай ТОЛЬКО JSON без пояснений:
-{{"verdicts":[{{"i":0,"cat":"...","keep":true,"score":7,"title":"...","tags":["..."]}}],
-"extra":[{{"t":5400,"cat":"смех","score":8,"title":"...","tags":["..."]}}]}}
+{{"verdicts":[{{"i":0,"cat":"...","keep":true,"score":7,"sin":20,"sout":35,"title":"...","tags":["..."]}}],
+"extra":[{{"t":5400,"cat":"смех","score":8,"sin":20,"sout":30,"title":"...","tags":["..."]}}]}}
 
 {body}"""
 
@@ -201,11 +284,14 @@ PROMPT_VISION = """Ты редактор нарезок стримов. Вот �
 Проверь каждого кандидата ГЛАЗАМИ по его крупному кадру (и по раскадровке):
 - keep=false, если кадры пустые: заставка, афк, статичный экран без событий;
 - score 0-10: насколько момент яркий (движение, эмоции, драка, смех, хайп);
-- можно поправить cat и title.
+- можно поправить cat и title;
+- sin: за сколько секунд ДО кандидата начинается событие (5-40),
+  sout: сколько секунд ПОСЛЕ длится развязка (10-60) — клип должен быть
+  законченным: от завязки до успокоения, без внезапного обрыва.
 Кандидаты:
 {body}
 Отвечай ТОЛЬКО JSON без пояснений, перечисли ВСЕ кандидаты:
-{{"verdicts":[{{"i":0,"keep":true,"score":7,"cat":"смех","title":"..."}}]}}"""
+{{"verdicts":[{{"i":0,"keep":true,"score":7,"sin":20,"sout":35,"cat":"смех","title":"..."}}]}}"""
 
 # ---------- тело запроса ----------
 
@@ -285,7 +371,14 @@ def _ask_openai_style(url: str, model: str, key: str, body: str,
             continue
         if r.status_code < 400:
             try:
-                return r.json()["choices"][0]["message"]["content"]
+                msg = r.json()["choices"][0]["message"] or {}
+                content = msg.get("content")
+                if not content and msg.get("reasoning"):
+                    # reasoning-модели: финальный JSON иногда только в reasoning
+                    content = str(msg["reasoning"])[-4000:]
+                if not content:
+                    raise ValueError("пустой content")
+                return content
             except Exception as e:
                 last_err = f"не-JSON ответ ({e}): {r.text[:120]!r}"
                 print(f"ai: [{mdl}] {last_err}")
@@ -358,6 +451,11 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
                 base["title"] = str(x["title"])[:60]
             if x.get("tags"):
                 base["tags"] = _norm_tags(x["tags"])
+            sin, sout = _norm_sin_sout(x)
+            if sin is not None:
+                base["sin"] = sin
+            if sout is not None:
+                base["sout"] = sout
             if str(x.get("cat", "")).lower() in CATS:
                 base["cat"] = str(x["cat"]).lower()
             if "keep" in x:
@@ -368,8 +466,10 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
                 pass
         extras = _norm_extras(extras, wins)
         LAST_ENGINE = p["name"]
+        if p.get("key"):
+            budget_spend(1)                # успешный запрос -> списываем квоту
         print(f"ai[{p['name']}/{p['model']}]: вердикт по {len(got)}/{len(result)} "
-              f"кандидатам + {len(extras)} моментов с карты")
+              f"кандидатам + {len(extras)} моментов с карты (квота: {budget_left()})")
         return result, extras
     print("ai: ни один провайдер не ответил -> эвристика")
     return result, []
@@ -390,18 +490,25 @@ def vision_review(sheet_paths: list, tile_paths: list, cands: list,
     images = list(sheet_paths) + list(tile_paths)
     print(f"vision: отправляю {len(images)} изображений "
           f"(листов: {len(sheet_paths)}, кадров кандидатов: {len(tile_paths)})")
+    if budget_left() <= 0:
+        print("vision: дневная квота бесплатных запросов исчерпана — зрение пропускаем")
+        return None
     for p in (x for x in _providers() if x["vision"]):
         try:
             if p["kind"] == "gemini":
                 raw = _ask_gemini(p["url"], p["key"], text, channel, title, images)
             else:
                 raw = _ask_openai_style(p["url"], p["model"], p["key"], text,
-                                        channel, title, images)
+                                        channel, title, images,
+                                        aliases=p.get("aliases"))
             v, _e = _parse_any(raw)
             if not v:
                 print(f"vision[{p['name']}]: пустой ответ -> следующий провайдер")
                 continue
-            print(f"vision[{p['name']}/{p['model']}]: вердикт по {len(v)} кандидатам")
+            if p.get("key"):
+                budget_spend(1)
+            print(f"vision[{p['name']}/{p['model']}]: вердикт по {len(v)} кандидатам "
+                  f"(квота: {budget_left()})")
             return v
         except Exception as e:
             print(f"vision[{p['name']}]: не удалось ({str(e)[:140]}) -> следующий")
@@ -436,6 +543,11 @@ def apply_to_moments(moments: list, ranked: list) -> list:
         m["ai_tags"] = best.get("tags") or m["ai_tags"]
         m["ai_score10"] = float(best.get("score10") or 5)
         m["ai_keep"] = bool(best.get("keep", True))
+        # логические границы клипа от нейросети (сек до пика / сек после)
+        if best.get("sin") is not None:
+            m["ai_sin"] = _clamp(best["sin"], 5, 90, 30.0)
+        if best.get("sout") is not None:
+            m["ai_sout"] = _clamp(best["sout"], 10, 120, 40.0)
         if not m["ai_keep"]:
             m["score"] = float(m.get("score", 0)) * 0.25   # почти выкидываем
             m["boring"] = True

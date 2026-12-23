@@ -154,10 +154,24 @@ def pick_clips(moments: list[dict], rms: np.ndarray | None = None) -> list[dict]
             base = float(np.percentile(pos, 25))
     clips = []
     for m in moments:
-        start, end = max(0, m["t"] - CLIP_BEFORE_SEC), m["t"] + CLIP_AFTER_SEC
+        # логические границы от нейросети (sin = сек до пика, sout = сек после):
+        # клип открывается с завязки и закрывается на развязке, без обрывов
+        before = CLIP_BEFORE_SEC
+        after = CLIP_AFTER_SEC
+        if m.get("ai_sin") is not None:
+            try:
+                before = float(min(90.0, max(5.0, float(m["ai_sin"]))))
+            except Exception:
+                pass
+        if m.get("ai_sout") is not None:
+            try:
+                after = float(min(120.0, max(10.0, float(m["ai_sout"]))))
+            except Exception:
+                pass
+        start, end = max(0, m["t"] - before), m["t"] + after
         # «конец момента» из чата (чат затих): продлеваем хвост,
         # но не более чем в 3 раза дальше стандартного окна
-        tail = min(float(m.get("end") or 0), m["t"] + CLIP_AFTER_SEC * 3)
+        tail = min(float(m.get("end") or 0), m["t"] + after * 3)
         end = max(end, tail)
         if base and rms is not None and len(rms):
             start = _quiet_start(rms, m["t"], start, base)
