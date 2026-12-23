@@ -63,6 +63,15 @@ def _history(playlist_url: str) -> tuple[list, float]:
     return segs, total
 
 
+def _as_url(target: str) -> str:
+    """Логин или ссылка -> полный URL канала (yt-dlp голый логин не понимает:
+    process_live_tail передаёт логин из watcher'а — без этого хвост не записывался)."""
+    t = (target or "").strip()
+    if t.startswith("http://") or t.startswith("https://"):
+        return t
+    return f"https://twitch.tv/{t}"
+
+
 def record_tail(channel_url: str, want_sec: float) -> str | None:
     """Докачивает хвост эфира: последние want_sec секунд из истории HLS.
 
@@ -70,7 +79,7 @@ def record_tail(channel_url: str, want_sec: float) -> str | None:
     — Twitch отдаёт последние сегменты плейлиста задним числом, дальше
     запись идёт в сторону live-edge. Возвращает путь mp4 или None.
     """
-    master = stream_url(channel_url)
+    master = stream_url(_as_url(channel_url))
     if not master:
         print("live: поток не получен")
         return None
@@ -125,7 +134,7 @@ def cleanup(path: str) -> None:
 # ---------- старый путь (ручные запуски) ----------
 
 def record_live(channel_url: str, minutes: int = LIVE_WINDOW_MIN) -> str | None:
-    m3u8 = stream_url(channel_url)
+    m3u8 = stream_url(_as_url(channel_url))
     if not m3u8:
         return None
     os.makedirs(WORK, exist_ok=True)
