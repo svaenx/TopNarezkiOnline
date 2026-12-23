@@ -2,7 +2,8 @@
 """Детект моментов по АУДИО: громкость/крики + маты через whisper."""
 import subprocess, os, json
 import numpy as np
-from config import PROFANITY, CLIP_BEFORE_SEC, CLIP_AFTER_SEC, MIN_CLIP_GAP_SEC, MAX_CLIPS_PER_STREAM
+from config import (PROFANITY, CLIP_BEFORE_SEC, CLIP_AFTER_SEC, MIN_CLIP_GAP_SEC,
+                    MAX_CLIPS_PER_STREAM, WHISPER_CLIP_MODEL)
 from downloader import download_audio
 
 WORK = "work"
@@ -59,17 +60,32 @@ def ensure_model(model_size: str = "base") -> str:
         print(f"модель: {f} скачан")
     return d
 
-def transcribe_words(pcm_path: str, model_size: str = "base") -> list[dict]:
+def transcribe_words(pcm_path: str, model_size: str = WHISPER_CLIP_MODEL) -> list[dict]:
     from faster_whisper import WhisperModel
     model = WhisperModel(ensure_model(model_size), device="cpu", compute_type="int8")
     wav = os.path.join(WORK, "audio.wav")
     subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
                     "-f", "s16le", "-ar", "16000", "-ac", "1",
                     "-i", pcm_path, "-y", wav], check=True)
-    segments, _ = model.transcribe(wav, language="ru",
-                                   word_timestamps=True, vad_filter=True)
-    return [{"t0": w.start, "t1": w.end, "word": w.word.lower().strip()}
-            for seg in segments for w in (seg.words or [])]
+    # condition_on_previous_text=False: без него whisper «залипает» и повторяет
+    # одну галлюцинацию по всему клипу (та самая «МЕНЯ НЕ ВАЛИТСЯ»).
+    # initial_prompt настраивает модель на разговорную речь стрима.
+    segments, _ = model.transcribe(
+        wav, language="ru", word_timestamps=True, vad_filter=True,
+        condition_on_previous_text=False,
+        initial_prompt="Разговорный русский стрим, живая речь со сленгом.")
+    out = []
+    for seg in segments:
+        for w in (seg.words or []):
+            word = (w.word or "").lower().strip()
+            # мусорные «слова» (галлюцинации: одиночные символы, иностранные вставки)
+            letters = sum(1 for c in word if c.isalpha())
+            if letters < 1:
+                continue
+            if letters == 1 and word not in ("а", "и", "в", "с", "к", "у", "о", "я", "а"):
+                continue
+            out.append({"t0": w.start, "t1": w.end, "word": word})
+    return out
 
 def profanity_hits(words: list[dict]) -> list[dict]:
     return [{"t": w["t0"], "word": w["word"]} for w in words
@@ -84,7 +100,58 @@ def score_moments(vol_spikes: list[dict], hits: list[dict]) -> list[dict]:
             moments.append({"t": h["t"], "score": 15.0})
     return sorted(moments, key=lambda m: -m["score"])
 
-def pick_clips(moments: list[dict]) -> list[dict]:
+def _quiet_start(rms: np.ndarray, peak: int, cand_start: int, base: float) -> int:
+    """Логическое начало: последняя «тихая точка» перед пиком.
+
+    Сканируем назад от peak-8 к cand_start; если находим окно 2 c, где звук
+    ниже 1.2*базы (пауза перед действием) — начинаем от него: у клипа
+    появляется естественное начало, а не «середина фразы».
+    """
+    n = len(rms)
+    # ищем в двойном окне: сцена может начинаться раньше, чем peak-30
+    lo = max(0, int(cand_start) - CLIP_BEFORE_SEC)
+    hi = max(lo, min(int(peak) - 8, n - 3))
+    i = hi
+    while i >= lo:
+        seg = rms[i:min(i + 2, n)]
+        if len(seg) and float(np.max(seg)) < base * 1.2:
+            return max(lo, min(i + 1, int(peak) - 6))
+        i -= 1
+    return lo
+
+
+def _quiet_end(rms: np.ndarray, peak: int, cand_end: int, cap: int,
+               base: float) -> int:
+    """Логический конец: первая пауза после пика (4 c тишины < 1.35*базы).
+
+    Хвост тянем до затихания действия (максимум до cap — конца по чату),
+    а не обрываем ровно через CLIP_AFTER_SEC — у клипа появляется завершение.
+    """
+    n = len(rms)
+    lo = max(int(peak) + 12, int(cand_end) - 25)
+    hi = min(int(cap), n - 4)
+    if hi <= lo:
+        return min(max(int(cand_end), int(peak) + 10), int(cap))
+    i = lo
+    while i <= hi:
+        seg = rms[i:min(i + 4, n)]
+        if len(seg) and float(np.max(seg)) < base * 1.35:
+            return min(i + 3, int(cap))
+        i += 1
+    return int(cap)
+
+
+def pick_clips(moments: list[dict], rms: np.ndarray | None = None) -> list[dict]:
+    """Моменты -> окна клипов. Если дан rms (кривая громкости), границы
+    подгоняются под реальные паузы: начало = тихая точка перед пиком,
+    конец = затихание действия (или затихание чата, что позже)."""
+    base = None
+    if rms is not None and len(rms):
+        pos = rms[rms > 0]
+        if len(pos):
+            # 25-й процентиль = уровень «пауз»: устойчив даже когда шум
+            # занимает большую часть стрима (медиана съезжала в шум)
+            base = float(np.percentile(pos, 25))
     clips = []
     for m in moments:
         start, end = max(0, m["t"] - CLIP_BEFORE_SEC), m["t"] + CLIP_AFTER_SEC
@@ -92,6 +159,9 @@ def pick_clips(moments: list[dict]) -> list[dict]:
         # но не более чем в 3 раза дальше стандартного окна
         tail = min(float(m.get("end") or 0), m["t"] + CLIP_AFTER_SEC * 3)
         end = max(end, tail)
+        if base and rms is not None and len(rms):
+            start = _quiet_start(rms, m["t"], start, base)
+            end = _quiet_end(rms, m["t"], end, end, base)
         if any(not (end < c["start"] - MIN_CLIP_GAP_SEC or
                     start > c["end"] + MIN_CLIP_GAP_SEC) for c in clips):
             continue
@@ -115,7 +185,7 @@ def find_moments_audio(url: str, model_size: str = "base") -> list[dict]:
     return pick_clips(score_moments(spikes, hits))
 
 def transcribe_clip_words(clip_paths: list[str], clips: list[dict],
-                          model_size: str = "base") -> list[dict]:
+                          model_size: str = WHISPER_CLIP_MODEL) -> list[dict]:
     """Whisper ТОЛЬКО по нарезанным клипам (вместо всего VODа).
 
     Это ускоряет прогон в ~20 раз: вместо 2-4 часов транскрипции 8-часового

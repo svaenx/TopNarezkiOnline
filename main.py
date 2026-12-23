@@ -241,6 +241,108 @@ def build_stream_map(msgs: list, rms, marks: list, duration: float,
         filled.append(quiet_row(prev_end, int(dur)))
     return filled[:320]
 
+# ---------- нейро-редактор (общий для VODов и хвостов эфира) ----------
+
+def apply_ai(moments: list, wins: list, login: str, title: str,
+             stream_map: list | None = None,
+             frames: tuple | None = None) -> tuple[list, bool]:
+    """Вердикт нейросети: текст по карте/кандидатам + (опц.) зрение + строгий отбор.
+
+    moments: [{"t","score",...}], wins: окна-кандидаты, stream_map: карта минут
+    ВСЕГО стрима, frames: (frames_dir, times, dur) — кадры для зрительской
+    проверки кандидатов.
+    Возвращает (moments, ai_ok). При AI_STRICT остаются ТОЛЬКО моменты с
+    ai_keep=True и оценкой >= AI_MIN_SCORE (не более AI_MAX_CLIPS).
+    """
+    import ai_rank
+    ai_ok = False
+    ranked: list = []
+    try:
+        smap = stream_map or []
+        if smap:
+            print(f"Карта стрима для нейросети: {len(smap)} минут")
+        ranked, extras = ai_rank.rank_moments(wins, login, title, stream_map=smap)
+        ai_ok = bool(ai_rank.LAST_ENGINE)
+        n_before = len(moments)
+        moments = ai_rank.apply_to_moments(moments, ranked)
+        # extra: моменты, найденные нейросетью на карте (без сигналов-кандидатов)
+        for x in extras or []:
+            if not any(abs(m["t"] - float(x["t"])) < 60 for m in moments):
+                moments.append({"t": float(x["t"]),
+                                "score": 40.0 + 3.0 * float(x.get("score10") or 5),
+                                "ai_cat": x.get("cat") or "",
+                                "ai_title": x.get("title") or "",
+                                "ai_tags": x.get("tags") or [],
+                                "ai_score10": float(x.get("score10") or 5),
+                                "ai_keep": True})
+        moments = sorted(moments, key=lambda m: -float(m.get("score", 0)))
+        print(f"Нейро-фильтр: {n_before} -> {len(moments)} моментов "
+              f"(движок: {ai_rank.LAST_ENGINE or 'эвристика'}; категории: "
+              + ", ".join(sorted({m.get('ai_cat', '') for m in moments if m.get('ai_cat')})) + ")")
+    except Exception as e:
+        print(f"ai: пропущен ({e})")
+        return moments, False
+
+    # --- нейросеть смотрит КАДРЫ (если провайдер умеет зрение и кадры есть) ---
+    if ai_ok and AI_VISION and ranked and frames and frames[1]:
+        fdir, times, vdur = frames
+        try:
+            import shutil
+            import stream_vision as sv
+            vdur = float(vdur or 3600)
+            ov_step = max(AI_FRAME_STEP_SEC, -(-int(vdur) // (8 * 48)))
+            idx = sv.overview_grid(times, ov_step)
+            sheets = sv.make_sheets(fdir, [times[k] for k in idx],
+                                    files=[f"f{k + 1:06d}.jpg" for k in idx])[:8]
+            cand = [m for m in moments][:AI_CANDIDATES]
+            tiles = sv.frames_near(fdir, times,
+                                   [float(m["t"]) for m in cand],
+                                   os.path.join("work", "frames_cand"))[:12]
+            vres = ai_rank.vision_review(
+                sheets, tiles,
+                [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
+                  "title": m.get("ai_title") or ""} for i, m in enumerate(cand)],
+                login, title)
+            got = {int(v["i"]): v for v in (vres or [])
+                   if isinstance(v, dict) and v.get("i") is not None}
+            for i, m in enumerate(cand):
+                v = got.get(i) or {}
+                if "keep" in v:
+                    m["ai_keep"] = bool(v["keep"])
+                    if not m["ai_keep"]:
+                        m["boring"] = True
+                try:
+                    if v.get("score") is not None:
+                        m["ai_score10"] = max(0.0, min(10.0, float(v["score"])))
+                except Exception:
+                    pass
+                if str(v.get("cat", "")).lower() in ai_rank.CATS:
+                    m["ai_cat"] = str(v["cat"]).lower()
+                if v.get("title"):
+                    m["ai_title"] = str(v["title"])[:60]
+            moments = sorted([m for m in moments if not m.get("boring")],
+                             key=lambda m: -float(m.get("score", 0)))
+            print(f"vision: проверено {len(got)}/{len(cand)} кандидатов по кадрам")
+            shutil.rmtree(os.path.join("work", "frames_cand"), ignore_errors=True)
+        except Exception as e:
+            print(f"vision: пропущен ({e})")
+
+    # --- СТРОГО: режем ТОЛЬКО лучшие моменты по мнению нейросети ---
+    if ai_ok and AI_STRICT:
+        strict = [m for m in moments
+                  if m.get("ai_keep") and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE]
+        if strict:
+            strict.sort(key=lambda m: -(float(m.get("ai_score10") or 0)))
+            strict = strict[:AI_MAX_CLIPS]
+            print(f"Вердикт нейросети: режу ТОЛЬКО {len(strict)} лучших "
+                  f"(порог {AI_MIN_SCORE}/10, кандидатов было {len(moments)})")
+            moments = strict
+        else:
+            print("Нейросеть: достойных моментов на стриме нет — не нарезаем")
+            moments = []
+    return moments, ai_ok
+
+
 def process_twitch_vod(url: str):
     import time as _time
     _t0 = _time.time()
@@ -306,99 +408,19 @@ def process_twitch_vod(url: str):
         moments = merge_clip_marks(moments, marks)
 
     # --- нейро-редактор: карта ВСЕГО стрима + вердикт по кандидатам ---
-    ai_ok = False
-    ranked: list = []
-    try:
-        import ai_rank
-        smap = build_stream_map(msgs, rms, marks, dur)
-        print(f"Карта стрима для нейросети: {len(smap)} минут "
-              f"(стрим ~{int(dur or len(rms)) // 60} мин)")
-        wins = build_windows(hspikes, moments, marks)
-        ranked, extras = ai_rank.rank_moments(wins, login, title, stream_map=smap)
-        ai_ok = bool(ai_rank.LAST_ENGINE)
-        n_before = len(moments)
-        moments = ai_rank.apply_to_moments(moments, ranked)
-        # extra: моменты, найденные нейросетью на карте (без сигналов-кандидатов)
-        for x in extras or []:
-            if not any(abs(m["t"] - float(x["t"])) < 60 for m in moments):
-                moments.append({"t": float(x["t"]),
-                                "score": 40.0 + 3.0 * float(x.get("score10") or 5),
-                                "ai_cat": x.get("cat") or "",
-                                "ai_title": x.get("title") or "",
-                                "ai_tags": x.get("tags") or [],
-                                "ai_score10": float(x.get("score10") or 5),
-                                "ai_keep": True})
-        moments = sorted(moments, key=lambda m: -float(m.get("score", 0)))
-        print(f"Нейро-фильтр: {n_before} -> {len(moments)} моментов "
-              f"(движок: {ai_rank.LAST_ENGINE or 'эвристика'}; категории: "
-              + ", ".join(sorted({m.get('ai_cat', '') for m in moments if m.get('ai_cat')})) + ")")
-    except Exception as e:
-        print(f"ai: пропущен ({e})")
-
-    # --- нейросеть смотрит КАДРЫ всего стрима (если провайдер умеет зрение) ---
-    if ai_ok and AI_VISION and times and ranked:
-        try:
-            import shutil
-            import stream_vision as sv
-            vdur = dur or float(len(rms))
-            # обзор: шаг подбираем так, чтобы листов было <= 8 (лимит картинок)
-            ov_step = max(AI_FRAME_STEP_SEC, -(-int(vdur) // (8 * 48)))
-            idx = sv.overview_grid(times, ov_step)
-            sheets = sv.make_sheets(fdir, [times[k] for k in idx],
-                                    files=[f"f{k + 1:06d}.jpg" for k in idx])[:8]
-            cand = [m for m in moments][:AI_CANDIDATES]
-            # по 1 крупному кадру на кандидата: 8 листов + 12 кадров = 20 картинок
-            tiles = sv.frames_near(fdir, times,
-                                   [float(m["t"]) for m in cand],
-                                   os.path.join("work", "frames_cand"))[:12]
-            vres = ai_rank.vision_review(
-                sheets, tiles,
-                [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
-                  "title": m.get("ai_title") or ""} for i, m in enumerate(cand)],
-                login, title)
-            got = {int(v["i"]): v for v in (vres or [])
-                   if isinstance(v, dict) and v.get("i") is not None}
-            for i, m in enumerate(cand):
-                v = got.get(i) or {}
-                if "keep" in v:
-                    m["ai_keep"] = bool(v["keep"])
-                    if not m["ai_keep"]:
-                        m["boring"] = True
-                try:
-                    if v.get("score") is not None:
-                        m["ai_score10"] = max(0.0, min(10.0, float(v["score"])))
-                except Exception:
-                    pass
-                if str(v.get("cat", "")).lower() in ai_rank.CATS:
-                    m["ai_cat"] = str(v["cat"]).lower()
-                if v.get("title"):
-                    m["ai_title"] = str(v["title"])[:60]
-            moments = sorted([m for m in moments if not m.get("boring")],
-                             key=lambda m: -float(m.get("score", 0)))
-            print(f"vision: проверено {len(got)}/{len(cand)} кандидатов по кадрам")
-            _stage("зрение")
-            shutil.rmtree(fdir, ignore_errors=True)
-            shutil.rmtree(os.path.join("work", "frames_cand"), ignore_errors=True)
-        except Exception as e:
-            print(f"vision: пропущен ({e})")
-
-    # --- СТРОГО: режем ТОЛЬКО лучшие моменты по мнению нейросети ---
-    if ai_ok and AI_STRICT:
-        strict = [m for m in moments
-                  if m.get("ai_keep") and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE]
-        if strict:
-            strict.sort(key=lambda m: -(float(m.get("ai_score10") or 0)))
-            strict = strict[:AI_MAX_CLIPS]
-            print(f"Вердикт нейросети: режу ТОЛЬКО {len(strict)} лучших "
-                  f"(порог {AI_MIN_SCORE}/10, кандидатов было {len(moments)})")
-            moments = strict
-        else:
-            print("Нейросеть: достойных моментов на стриме нет — не нарезаем")
-            moments = []
-
-    clips = pick_clips(moments)
-    print(f"Моментов отобрано: {len(clips)}")
+    import shutil
+    smap = build_stream_map(msgs, rms, marks, dur)
+    print(f"Карта стрима для нейросети: {len(smap)} минут "
+          f"(стрим ~{int(dur or len(rms)) // 60} мин)")
+    wins = build_windows(hspikes, moments, marks)
+    frames = (fdir, times, dur or float(len(rms))) if times else None
+    moments, ai_ok = apply_ai(moments, wins, login, title,
+                              stream_map=smap, frames=frames)
+    shutil.rmtree(fdir, ignore_errors=True)
     _stage("вердикт нейросети")
+
+    clips = pick_clips(moments, rms=rms)
+    print(f"Моментов отобрано: {len(clips)}")
     if not clips:
         return url   # обработан, просто без ярких моментов
     paths = cut_clips(url, clips)
@@ -406,7 +428,8 @@ def process_twitch_vod(url: str):
     if paths:
         try:
             from vertical import verticalize
-            paths = verticalize(paths, login, title)
+            paths = verticalize(paths, login,
+                                [(c.get("ai_title") or "") for c in clips])
         except Exception as e:
             print(f"vertical: пропущен ({e})")
     # whisper только по коротким клипам (в ~20 раз быстрее полной транскрипции)
@@ -438,6 +461,117 @@ def publish_site(paths: list, clips: list, words: list, vid: str | None,
         site_publish.publish_clips(paths, clips, words, login, vtitle)
     except Exception as e:
         print(f"Публикация на сайт пропущена: {e}")
+
+def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) -> int:
+    """БЫСТРЫЙ ЦИКЛ: последние минуты ПРЯМОГО эфира -> готовые клипы.
+
+    from_sec/to_sec — окно в секундах ОТ НАЧАЛА СТРИМА (elapsed). Хвост
+    докачивается из HLS-истории (live.py.record_tail), моменты ищутся по
+    крикам + меткам зрительских клипов, нейросеть смотрит кадры хвоста и
+    решает, что резать (apply_ai). Возвращает число опубликованных клипов.
+    """
+    import shutil
+    import subprocess
+    import live as _live
+    from audio_analyzer import volume_curve, find_volume_spikes, score_moments
+    from cutter import cut_file_clips
+    from config import TAIL_MAX_CLIPS
+
+    print(f"=== Хвост эфира {login}: {int(from_sec) // 60}:{int(from_sec) % 60:02d}"
+          f"-{int(to_sec) // 60}:{int(to_sec) % 60:02d} от начала стрима ===")
+    path = _live.record_tail(login, max(90.0, float(to_sec) - float(from_sec)))
+    if not path:
+        return 0
+    try:
+        from vertical import _probe
+        _w, _h, dur = _probe(path)
+    except Exception:
+        dur = 0.0
+    if dur < 90:
+        print(f"Хвост слишком короткий ({dur:.0f} c) — пропускаю")
+        return 0
+    file_offset = max(0.0, float(to_sec) - dur)      # файл покрывает эфир с file_offset
+    start_rel = max(0.0, float(from_sec) - file_offset)  # свежая часть внутри файла
+    print(f"хвост: {dur:.0f} c файла, покрывает эфир с "
+          f"{int(file_offset) // 60}:{int(file_offset) % 60:02d}")
+
+    os.makedirs("work", exist_ok=True)
+    pcm = os.path.join("work", "tail_audio.pcm")
+    try:
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-i", path, "-ac", "1", "-ar", "16000",
+                        "-f", "s16le", "-y", pcm], check=True, timeout=300)
+    except Exception as e:
+        print(f"звук хвоста: {e}")
+        return 0
+    rms = volume_curve(pcm)
+    spikes = find_volume_spikes(rms)
+    print(f"Крики/всплески громкости: {len(spikes)}")
+    moments = score_moments(spikes, [])
+    # свежая часть файла: моменты из уже нарезанного прошлого не дублируем
+    moments = [m for m in moments if float(m["t"]) >= start_rel]
+
+    # метки зрителей: их клипы по ЭТОМУ стриму (смещение от начала эфира)
+    marks: list = []
+    try:
+        from chat_analyzer import clip_hype_marks
+        for m in clip_hype_marks(login, None, max_age_hours=6):
+            t = float(m["t"]) - file_offset
+            if t >= start_rel and t < dur:
+                marks.append({"t": t, "count": m.get("count", 1),
+                              "views": m.get("views", 0)})
+        if marks:
+            print(f"Зрительских клипов в хвосте: {len(marks)} -> "
+                  + ", ".join(f"{int(m['t']) // 60}:{int(m['t']) % 60:02d}"
+                              f"(x{m['count']},★{m['views']})" for m in marks[:8]))
+            moments = merge_clip_marks(moments, marks)
+    except Exception as e:
+        print(f"метки зрителей: {e}")
+    if not moments:
+        print("Хвост без ярких моментов — не нарезаем")
+        return 0
+
+    # нейросеть смотрит кадры хвоста
+    frames = None
+    fdir = os.path.join("work", "frames_tail")
+    try:
+        import ai_rank as _ar
+        import stream_vision as sv
+        if _ar.vision_available():
+            times = sv.frames_from_file(path, 5, fdir)
+            frames = (fdir, times, dur)
+    except Exception as e:
+        print(f"кадры хвоста: {e}")
+    wins = build_windows([], moments, marks)
+    moments, _ai_ok = apply_ai(moments, wins, login, title,
+                               stream_map=[], frames=frames)
+    shutil.rmtree(fdir, ignore_errors=True)
+    if not moments:
+        return 0
+
+    clips = pick_clips(moments, rms=rms)[:TAIL_MAX_CLIPS]
+    print(f"Моментов отобрано из хвоста: {len(clips)}")
+    if not clips:
+        return 0
+    paths = cut_file_clips(path, clips)
+    if not paths:
+        return 0
+    try:
+        from vertical import verticalize
+        paths = verticalize(paths, login,
+                            [(c.get("ai_title") or "") for c in clips])
+    except Exception as e:
+        print(f"vertical: пропущен ({e})")
+    words = transcribe_clip_words(paths, clips)
+    add_subtitles(paths, words, clips)
+    # на карточки сайта — времена ОТ НАЧАЛА СТРИМА (как у VODов)
+    for c in clips:
+        c["start"] = file_offset + float(c["start"])
+        c["end"] = file_offset + float(c["end"])
+    publish_site(paths, clips, words, None, "", login, title)
+    send_clips(paths)
+    return len(paths)
+
 
 def process_twitch_channel(url: str, skip_vods: tuple = ()):
     """Обрабатывает канал: live-хвост или первый необработанный VOD.

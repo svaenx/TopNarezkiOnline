@@ -7,9 +7,14 @@ on:
         description: "Ссылки через запятую (пусто = автослежка по списку каналов)"
         required: false
         default: ""
+  # цепочка: каждый прогон запускает следующий через ~15 минут
+  # (repository_dispatch не троттлится GitHub'ом, в отличие от schedule)
+  repository_dispatch:
+    types: [clipper-chain]
   schedule:
-    # каждые 10 минут: прогон короткий, очередность держит concurrency
-    - cron: "*/10 * * * *"
+    # запасной пульс раз в 2 часа: если цепочка умерла (сбой сети/квоты),
+    # этот прогон её возобновит
+    - cron: "23 */2 * * *"
 
 # один прогон за раз, остальные ждут очереди (не ломают state.json)
 concurrency:
@@ -22,7 +27,7 @@ permissions:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -30,10 +35,16 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+          cache: "pip"
       - name: Установка ffmpeg и зависимостей
         run: |
           sudo apt-get update && sudo apt-get install -y ffmpeg
           pip install -r requirements.txt
+      - name: Кэш модели whisper (460 МБ, чтобы не качать каждый прогон)
+        uses: actions/cache@v4
+        with:
+          path: work/whisper-small
+          key: whisper-small-v1
       - name: Прогон нарезальщика
         env:
           TARGETS: ${{ github.event.inputs.targets }}
@@ -48,11 +59,13 @@ jobs:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
         run: |
+          SECONDS=0
           if [ -n "$TARGETS" ]; then
             python main.py "$TARGETS"
           else
             python watcher.py
           fi
+          echo "WORK_SEC=$SECONDS" >> "$GITHUB_ENV"
       - name: Залить клипы и превью в ветку cdn (raw = CORS-CDN для сайта)
         if: always()
         env:
@@ -86,6 +99,34 @@ jobs:
             fi
           fi
           exit 0
+      - name: Цепочка — запустить следующий прогон через ~15 минут
+        if: always()
+        env:
+          DISPATCH_TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+        run: |
+          # держим такт ~15 минут: досыпаем недостающее к времени работы
+          SLEEP=$(( 900 - ${WORK_SEC:-0} ))
+          if [ "$SLEEP" -gt 0 ] && [ "$SLEEP" -lt 900 ]; then
+            echo "жду ${SLEEP} c до следующего прогона..."
+            sleep "$SLEEP" || true
+          fi
+          if [ -z "$DISPATCH_TOKEN" ]; then
+            echo "DISPATCH_TOKEN не задан — цепочку продолжит запасной cron"
+            exit 0
+          fi
+          for i in 1 2 3; do
+            CODE=$(curl -s -o /tmp/dispatch_resp.json -w "%{http_code}" -X POST \
+              -H "Authorization: Bearer $DISPATCH_TOKEN" \
+              -H "Accept: application/vnd.github+json" \
+              https://api.github.com/repos/${{ github.repository }}/dispatches \
+              -d '{"event_type":"clipper-chain"}')
+            echo "dispatch попытка $i -> HTTP $CODE"
+            if [ "$CODE" = "204" ]; then
+              echo "следующий прогон запланирован"
+              break
+            fi
+            sleep 30
+          done
       - uses: actions/upload-artifact@v4
         if: always()
         with:

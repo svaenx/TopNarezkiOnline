@@ -1,22 +1,33 @@
 # -*- coding: utf-8 -*-
-"""Автослежка по расписанию: каналы Twitch из config.py и subscriptions.json.
+"""Автослежка: БЫСТРЫЙ ЦИКЛ по эфирам + догон VODов.
 
-Обработанные VODы запоминаются в state.json (done) — чтобы каждые 6 часов
-не нарезать один и тот же стрим заново. state.json и clips.json коммитятся
-workflow-ом обратно в репозиторий, поэтому дедупликация и сайт работают
-и между запусками.
+Новый порядок прогона (клипы выходят каждые ~10-15 минут):
 
-Чтобы уложиться в лимит задачи (6 часов), watcher обрабатывает каналы
-по очереди и останавливается по тайм-бюджету: кто не успел — нарезается
-в следующем запуске (порядок не меняется, ничего не теряется).
+1. Пакетный запрос GQL: кто из каналов сейчас в эфире (один запрос на все).
+2. Если есть живые каналы — докачиваем ХВОСТ эфира (последние
+   LIVE_TAIL_MIN минут из HLS-истории Twitch), нейросеть смотрит кадры,
+   нарезаем 1-3 клипа и публикуем сразу. Между прогонами ~15 минут,
+   окно хвоста двигается вперёд (state.json live_tail).
+   Эфиры чередуются по очереди (round-robin), чтобы никто не голодал.
+3. Если эфиров нет — догоняем VODы (первый необработанный), как раньше.
+
+state.json (done + live_tail) коммитится workflow-ом между прогонами.
 """
 import json, os, time
-from config import STREAMERS
-from main import process_twitch_channel
+from datetime import datetime, timezone
+
+import requests
+
+from config import (STREAMERS, LIVE_TAIL_MIN, LIVE_MIN_VIEWERS, LIVE_MAX_PER_RUN)
+from main import process_twitch_channel, process_live_tail
+from chat_analyzer import GQL_URL, _headers, channel_login
 
 STATE_FILE = "state.json"
 KEEP_DONE = 300   # сколько последних обработанных VODов помнить
-TIME_BUDGET_MIN = float(os.environ.get("CLIP_TIME_BUDGET_MIN", "260"))  # минут на прогон
+TIME_BUDGET_MIN = float(os.environ.get("CLIP_TIME_BUDGET_MIN", "25"))  # минут на прогон
+
+Q_LIVE_BATCH = ""  # строится в live_status()
+
 
 def load_state():
     if os.path.exists(STATE_FILE):
@@ -26,8 +37,10 @@ def load_state():
             pass
     return {"done": []}
 
+
 def save_state(st):
     json.dump(st, open(STATE_FILE, "w"), ensure_ascii=False)
+
 
 def all_channels() -> list:
     """config.STREAMERS + Twitch-каналы из subscriptions.json (сайт может менять)."""
@@ -45,24 +58,120 @@ def all_channels() -> list:
             seen.add(c); uniq.append(c)
     return uniq
 
-if __name__ == "__main__":
-    st = load_state()
-    done = st.setdefault("done", [])
-    started = time.time()
-    processed = 0
-    for ch in all_channels():
-        if time.time() - started > TIME_BUDGET_MIN * 60 and processed > 0:
-            print(f"Тайм-бюджет {TIME_BUDGET_MIN:.0f} мин исчерпан — "
-                  f"остальные каналы нарежутся в следующем запуске")
+
+def live_status(logins: list) -> dict:
+    """Один пакетный GQL-запрос: {login: {"viewers", "started_at", "title"}}.
+
+    Только для каналов, которые сейчас в эфире; остальные отсутствуют в ответе.
+    """
+    logins = [l for l in logins if l]
+    if not logins:
+        return {}
+    parts = [f'u{i}: user(login: "{lg}") {{ login stream {{ viewers createdAt title }} }}'
+             for i, lg in enumerate(logins)]
+    q = "{" + " ".join(parts) + "}"
+    try:
+        r = requests.post(GQL_URL, json={"query": q}, headers=_headers(), timeout=20)
+        data = (r.json().get("data") or {})
+    except Exception as e:
+        print(f"GQL live-статус: {e}")
+        return {}
+    out = {}
+    for i, lg in enumerate(logins):
+        st = ((data.get(f"u{i}") or {}).get("stream"))
+        if st:
+            out[lg] = {"viewers": int(st.get("viewers") or 0),
+                       "started_at": str(st.get("createdAt") or ""),
+                       "title": str(st.get("title") or "")}
+    return out
+
+
+def _started_ts(iso: str) -> float | None:
+    try:
+        return datetime.fromisoformat(iso.replace("Z", "+00:00")).timestamp()
+    except Exception:
+        return None
+
+
+def process_live_channels(live: dict, logins: list, st: dict, started: float) -> int:
+    """Быстрый цикл: хвосты эфиров. Возвращает число обработанных эфиров."""
+    tails = st.setdefault("live_tail", {})
+    # приоритет = порядок каналов, но чередуем: последний обработанный идёт в конец
+    last = st.get("live_rr") or ""
+    order = [l for l in logins if l in live]
+    order.sort(key=lambda l: ((logins.index(l) - (logins.index(last) + 1))
+                              % max(len(logins), 1)))
+    done_n = 0
+    for login in order:
+        if done_n >= LIVE_MAX_PER_RUN:
             break
+        if time.time() - started > TIME_BUDGET_MIN * 60 * 0.6 and done_n > 0:
+            print("Тайм-бюджет быстрого цикла — остальные эфиры в следующем прогоне")
+            break
+        info = live[login]
+        if info.get("viewers", 0) < LIVE_MIN_VIEWERS:
+            print(f"{login}: онлайн {info.get('viewers')} < {LIVE_MIN_VIEWERS} — пропускаю")
+            continue
+        ts = _started_ts(info.get("started_at") or "")
+        prev = tails.get(login) or {}
+        if ts and prev.get("stream") != info.get("started_at"):
+            prev = {"stream": info.get("started_at"), "end": 0.0}
+            tails[login] = prev
+        elapsed = (time.time() - ts) if ts else \
+            (float(prev.get("end") or 0) + LIVE_TAIL_MIN * 60)
+        edge = elapsed - 45.0                       # отступ от live-edge
+        start_at = max(float(prev.get("end") or 0.0), edge - LIVE_TAIL_MIN * 60.0)
+        fresh = edge - start_at
+        if fresh < 150:
+            print(f"{login}: нового хвоста мало ({fresh:.0f} c) — в следующем прогоне")
+            continue
+        try:
+            n = process_live_tail(login, info.get("title") or "", start_at, edge)
+            prev["end"] = edge
+            st["live_rr"] = login
+            done_n += 1
+            save_state(st)
+            print(f"{login}: хвост обработан, клипов: {n}")
+        except Exception as e:
+            print(f"хвост {login}: ошибка {e}")
+    return done_n
+
+
+def backfill_vods(channels: list, st: dict, started: float) -> int:
+    """Догон VODов: один необработанный VOD за прогон (укладывается в цикл)."""
+    live = live_status([channel_login(c) for c in channels])
+    done = st.setdefault("done", [])
+    for ch in channels:
+        login = channel_login(ch)
+        if not login:
+            continue
+        if login in live:
+            print(f"{login}: сейчас в эфире — VOD догоним после стрима")
+            continue
         try:
             vod = process_twitch_channel(ch, skip_vods=tuple(done))
             if vod:
                 done.append(vod)
                 del done[:-KEEP_DONE]
-                processed += 1
                 save_state(st)
+                return 1
         except Exception as e:
             print(f"Ошибка по {ch}: {e}")
+    print("Все свежие VODы уже нарезаны")
+    return 0
+
+
+if __name__ == "__main__":
+    started = time.time()
+    st = load_state()
+    channels = all_channels()
+    logins = [channel_login(c) for c in channels]
+    status = live_status(logins)
+    if status:
+        print("В эфире: " + ", ".join(
+            f"{l}({s['viewers']})" for l, s in status.items()))
+    n = process_live_channels(status, logins, st, started)
+    if n == 0:
+        backfill_vods(channels, st, started)
     save_state(st)
-    print(f"Слежка завершена: обработано VODов за прогон: {processed}")
+    print(f"Слежка завершена: эфиров обработано за прогон: {n}")

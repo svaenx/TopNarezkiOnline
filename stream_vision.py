@@ -102,6 +102,22 @@ def sample_frames_grid(playlist: str, duration: float, out_dir: str,
     return times
 
 
+def frames_from_file(path: str, step: int, out_dir: str) -> list[float]:
+    """Кадры из ГОТОВОГО файла (хвост прямого эфира) с шагом step секунд.
+
+    Никакого HLS: файл уже скачан, ffmpeg просто разгребает его.
+    Возвращает времена кадров (от начала файла); файлы f000001.jpg...
+    """
+    os.makedirs(out_dir, exist_ok=True)
+    pat = os.path.join(out_dir, "f%06d.jpg")
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                    "-i", path, "-vf", f"fps=1/{int(step)},scale=320:-2",
+                    "-q:v", "7", "-y", pat],
+                   check=True, timeout=600)
+    files = sorted(f for f in os.listdir(out_dir) if f.endswith(".jpg"))
+    return [i * step for i in range(len(files))]
+
+
 def overview_grid(times: list[float], target_step: int = AI_FRAME_STEP_SEC) -> list[int]:
     """Индексы кадров обзорной раскадровки (шаг ~target_step c по мелкой сетке)."""
     if len(times) < 2:

@@ -1,11 +1,128 @@
 # -*- coding: utf-8 -*-
-"""Live-режим: поймать хвост прямого эфира, найти моменты, нарезать."""
-import subprocess, os
+"""Live-режим: хвосты прямых эфиров.
+
+record_tail(): докачивает последние минуты эфира из HLS-плейлиста Twitch
+(плейлист держит ~10-15 минут истории сегментов) — это основа «быстрого
+цикла»: клип выходит каждые ~15 минут, НЕ дожидаясь конца стрима.
+
+record_live()/process_live(): старый путь «записать 30 минут в реальном
+времени» — оставлен для ручных запусков с указанием канала.
+"""
+import os
+import re
+import subprocess
+from urllib.parse import urljoin
+
+import requests
+
 from yt import ytdlp, stream_url
 from audio_analyzer import (volume_curve, find_volume_spikes, transcribe_words,
                             profanity_hits, score_moments, pick_clips, WORK)
 
 LIVE_WINDOW_MIN = 30
+_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+
+
+def _media_playlist(master_url: str) -> str | None:
+    """URL медиа-плейлиста с наибольшим битрейтом из мастер-плейлиста."""
+    try:
+        r = requests.get(master_url, headers=_UA, timeout=20)
+        r.raise_for_status()
+        best, best_bw = None, -1
+        lines = r.text.splitlines()
+        for i, ln in enumerate(lines):
+            if ln.startswith("#EXT-X-STREAM-INF"):
+                m = re.search(r"BANDWIDTH=(\d+)", ln)
+                bw = int(m.group(1)) if m else 0
+                nxt = lines[i + 1].strip() if i + 1 < len(lines) else ""
+                if nxt and not nxt.startswith("#") and bw > best_bw:
+                    best, best_bw = nxt, bw
+        if not best:
+            return None
+        return best if best.startswith("http") else urljoin(master_url, best)
+    except Exception as e:
+        print(f"hls: мастер не разобран ({e})")
+        return None
+
+
+def _history(playlist_url: str) -> tuple[list, float]:
+    """Сегменты медиа-плейлиста: [(url, dur)], суммарная длительность истории."""
+    r = requests.get(playlist_url, headers=_UA, timeout=20)
+    r.raise_for_status()
+    segs, total, cur = [], 0.0, None
+    for ln in r.text.splitlines():
+        ln = ln.strip()
+        if ln.startswith("#EXTINF"):
+            m = re.search(r"#EXTINF:([\d.]+)", ln)
+            cur = float(m.group(1)) if m else 2.0
+        elif ln and not ln.startswith("#"):
+            if cur is not None:
+                segs.append((ln, cur))
+                total += cur
+            cur = None
+    return segs, total
+
+
+def record_tail(channel_url: str, want_sec: float) -> str | None:
+    """Докачивает хвост эфира: последние want_sec секунд из истории HLS.
+
+    ffmpeg открывает мастер-плейлист с live_start_index = -(N сегментов)
+    — Twitch отдаёт последние сегменты плейлиста задним числом, дальше
+    запись идёт в сторону live-edge. Возвращает путь mp4 или None.
+    """
+    master = stream_url(channel_url)
+    if not master:
+        print("live: поток не получен")
+        return None
+    media = _media_playlist(master) or master
+    try:
+        segs, total = _history(media)
+    except Exception as e:
+        print(f"live: плейлист не прочитан ({e})")
+        return None
+    if not segs:
+        return None
+    want = float(want_sec)
+    if want > total - 30.0:
+        want = total - 30.0                    # не просить больше, чем есть
+    if want < 90.0:
+        print(f"live: истории мало ({total:.0f} c) — пропускаю")
+        return None
+    # от live-edge назад набираем want секунд
+    acc, idx_start = 0.0, len(segs)
+    for i in range(len(segs) - 1, -1, -1):
+        acc += segs[i][1]
+        if acc >= want:
+            idx_start = i
+            break
+    n = len(segs) - idx_start
+    os.makedirs(WORK, exist_ok=True)
+    path = os.path.join(WORK, "live_tail.mp4")
+    print(f"live: докачиваю хвост {want / 60:.1f} мин ({n} сегментов из {len(segs)})...")
+    try:
+        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                        "-live_start_index", str(-n), "-i", master,
+                        "-t", str(int(want) + 15), "-c", "copy", "-y", path],
+                       timeout=int(want) + 300)
+    except subprocess.TimeoutExpired:
+        print("live: запись хвоста по таймауту (берём что есть)")
+    if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
+        return path
+    print("live: хвост не записался")
+    return None
+
+
+def cleanup(path: str) -> None:
+    """Удаляет временные файлы хвоста (mp4 + .pcm)."""
+    for p in (path, path + ".pcm", os.path.join(WORK, "tail_audio.pcm")):
+        try:
+            if p and os.path.exists(p):
+                os.remove(p)
+        except Exception:
+            pass
+
+
+# ---------- старый путь (ручные запуски) ----------
 
 def record_live(channel_url: str, minutes: int = LIVE_WINDOW_MIN) -> str | None:
     m3u8 = stream_url(channel_url)
@@ -18,6 +135,7 @@ def record_live(channel_url: str, minutes: int = LIVE_WINDOW_MIN) -> str | None:
                     "-c", "copy", "-y", path],
                    check=True, timeout=minutes * 60 + 300)
     return path
+
 
 def process_live(channel_url: str) -> list[str]:
     from cutter import cut_file_clips

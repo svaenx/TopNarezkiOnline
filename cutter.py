@@ -6,19 +6,34 @@ from yt import ytdlp
 def fmt(t: float) -> str:
     t = int(t); return f"{t//3600}:{(t%3600)//60:02d}:{t%60:02d}"
 
-def cut_file_clips(video_path: str, clips: list[dict], out_dir: str = "clips") -> list[str]:
+def cut_file_clips(video_path: str, clips: list[dict], out_dir: str = "clips",
+                   reencode: bool = True) -> list[str]:
+    """Резка из готового файла. reencode=True: точные границы (старт ровно
+    с запрошенной секунды, не с ближайшего ключевого кадра — иначе у клипов
+    «нет начала»). Дороже по CPU, но клипы короткие."""
     os.makedirs(out_dir, exist_ok=True)
     paths = []
     for i, c in enumerate(clips, 1):
         out = os.path.join(out_dir, f"clip_{i:02d}_{int(c['start'])}s.mp4")
-        subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
-                        "-ss", fmt(c["start"]), "-i", video_path,
-                        "-t", fmt(c["end"] - c["start"]),
-                        "-c", "copy", "-y", out],
-                       check=True, timeout=300)
-        if os.path.getsize(out) > 100_000:
+        dur = max(1.0, float(c["end"]) - float(c["start"]))
+        if reencode:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                                "-ss", fmt(c["start"]), "-i", video_path,
+                                "-t", fmt(dur),
+                                "-c:v", "libx264", "-preset", "veryfast",
+                                "-crf", "25", "-c:a", "aac", "-y", out],
+                               capture_output=True, text=True, timeout=600)
+        else:
+            r = subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
+                                "-ss", fmt(c["start"]), "-i", video_path,
+                                "-t", fmt(c["end"] - c["start"]),
+                                "-c", "copy", "-y", out],
+                               capture_output=True, text=True, timeout=300)
+        if r.returncode == 0 and os.path.getsize(out) > 100_000:
             print(f"OK: {out}")
             paths.append(out)
+        else:
+            print(f"FAIL фрагмента {i}: {r.stderr[-300:]}")
     return paths
 
 def cut_clips(vod_url: str, clips: list[dict], out_dir: str = "clips") -> list[str]:
