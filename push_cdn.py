@@ -94,26 +94,40 @@ def main():
         print("cdn: нет новых клипов")
         return
     copied = 0
+    new_names: set = set()
     for c in clips:
         name = os.path.basename(c)
         dst = os.path.join(store, "clips", name)
         shutil.copy2(c, dst)
+        new_names.add(name)
         copied += 1
         thumb = os.path.join(store, "thumbs", name.replace(".mp4", ".jpg"))
         if not os.path.exists(thumb):
             make_thumb(dst, thumb)
 
-    # держим последние KEEP_FILES, старые вычищаем из ветки
-    all_clips = sorted(glob.glob(os.path.join(store, "clips", "*.mp4")),
-                       key=os.path.getmtime)
+    # держим последние KEEP_FILES клипов, старые вычищаем из ветки.
+    # ВАЖНО: только что скопированные файлы НИКОГДА не удаляем. Клон ветки
+    # штампует всем старым файлам свежий mtime (=сейчас), поэтому сортировка
+    # «по mtime» обязана исключать новые файлы — иначе прореживание удаляло
+    # именно их (баг: «cdn: изменений нет» при новых клипах).
+    existing = sorted(
+        (p for p in glob.glob(os.path.join(store, "clips", "*.mp4"))
+         if os.path.basename(p) not in new_names),
+        key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
     removed = 0
-    for old in all_clips[:-KEEP_FILES]:
+    excess = max(0, len(existing) + len(new_names) - KEEP_FILES)
+    for old in existing[:excess]:
         os.remove(old)
         th = os.path.join(store, "thumbs",
                           os.path.basename(old).replace(".mp4", ".jpg"))
         if os.path.exists(th):
             os.remove(th)
         removed += 1
+    # осиротевшие превью (клип удалён в прошлый раз, а thumb остался)
+    live_names = {os.path.basename(p) for p in glob.glob(os.path.join(store, "clips", "*.mp4"))}
+    for th in glob.glob(os.path.join(store, "thumbs", "*.jpg")):
+        if os.path.basename(th).replace(".jpg", ".mp4") not in live_names:
+            os.remove(th)
 
     run(["git", "add", "-A"], cwd=store)
     diff = run(["git", "diff", "--cached", "--quiet"], cwd=store, check=False)
@@ -151,7 +165,7 @@ def main():
     if r.returncode != 0:
         print(f"cdn: push не прошёл: {r.stderr[-200:]}")
         return
-    print(f"cdn: {msg}; файлов в ветке: {len(all_clips) - removed}+{copied}, история {history} коммитов")
+    print(f"cdn: {msg}; файлов в ветке: {len(existing) - removed + copied}, история {history} коммитов")
     shutil.rmtree(store, ignore_errors=True)
 
 
