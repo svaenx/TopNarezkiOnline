@@ -124,9 +124,9 @@ def process_live_channels(live: dict, logins: list, st: dict, started: float) ->
     tails = st.setdefault("live_tail", {})
     # приоритет = порядок каналов, но чередуем: последний обработанный идёт в конец
     last = st.get("live_rr") or ""
+    last_idx = (logins.index(last) + 1) if last in logins else 0
     order = [l for l in logins if l in live]
-    order.sort(key=lambda l: ((logins.index(l) - (logins.index(last) + 1))
-                              % max(len(logins), 1)))
+    order.sort(key=lambda l: (logins.index(l) - last_idx) % max(len(logins), 1))
     done_n = 0
     for login in order:
         if done_n >= LIVE_MAX_PER_RUN:
