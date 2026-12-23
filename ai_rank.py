@@ -14,13 +14,17 @@ keep, оценка 0-10, цепляющее русское название и �
 ТОЛЬКО лучшие моменты по мнению нейросети. Дополнительно нейросеть может
 выбрать до 3 моментов прямо с карты (extra), которых нет среди кандидатов.
 
-Провайдеры (первый доступный побеждает):
+Провайдеры (первый доступный побеждает, перебор до первого успеха):
 1. GEMINI_API_KEY      — Google AI Studio, бесплатный ключ (aistudio.google.com),
                          gemini-2.0-flash: ~1500 запросов/день, зрение + 1M контекст.
 2. OPENROUTER_API_KEY  — Kimi K2:free (текст) + gemini-2.0-flash-exp:free (зрение).
-3. GH_TOKEN (Actions)  — GitHub Models openai/gpt-4o-mini, без ключей и VPN.
-4. Pollinations        — без ключей (text.pollinations.ai), только текст.
-5. Без сети            — эвристика по ключевым словам (как раньше).
+3. Pollinations        — без ключей (text.pollinations.ai), только текст;
+                         у них бывают битые алиасы и лимит 1 ответ/45 c — если
+                         починят, заработает сам, без ключей и VPN.
+4. Без сети            — эвристика по ключевым словам (как раньше).
+
+Важно: GitHub Models (бесплатная нейросеть через GITHUB_TOKEN) GitHub закрыл
+30.07.2026 — больше не провайдер.
 
 Раннеры GitHub Actions не в России — все эндпоинты доступны напрямую, VPN не нужен.
 """
@@ -62,9 +66,9 @@ def _providers() -> list:
                                             "google/gemini-2.0-flash-exp:free"),
                     "key": ork, "vision": True})
     if gh:
-        out.append({"name": "github-models", "kind": "openai",
-                    "url": "https://models.github.ai/inference/chat/completions",
-                    "model": "openai/gpt-4o-mini", "key": gh, "vision": True})
+        # GitHub Models закрыт GitHub'ом 30.07.2026 (эндпоинт отвечает заглушкой
+        # "OK") — токен не используем; оставлен комментарий для истории.
+        pass
     out.append({"name": "pollinations", "kind": "openai",
                 "url": "https://text.pollinations.ai/openai",
                 "model": "openai-fast", "key": "", "vision": False,
