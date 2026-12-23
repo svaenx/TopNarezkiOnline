@@ -258,7 +258,7 @@ def _ask_openai_style(url: str, model: str, key: str, body: str,
                       aliases: list | None = None) -> str:
     """OpenAI-совместимый вызов. aliases: запасные имена модели (у бесплатных
     шлюзов типа Pollinations алиасы бывают битыми — перебираем по очереди)."""
-    headers = {"Content-Type": "application/json"}
+    headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if key:
         headers["Authorization"] = f"Bearer {key}"
     if images:
@@ -271,11 +271,21 @@ def _ask_openai_style(url: str, model: str, key: str, body: str,
         messages = [{"role": "user", "content": body}]
     last_err = ""
     for mdl in (aliases or [model]):
-        r = requests.post(url, timeout=_TIMEOUT, headers=headers, json={
-            "model": mdl, "temperature": 0.3, "max_tokens": 2400,
-            "messages": messages})
+        try:
+            r = requests.post(url, timeout=_TIMEOUT, headers=headers, json={
+                "model": mdl, "temperature": 0.3, "max_tokens": 2400,
+                "messages": messages})
+        except Exception as e:
+            last_err = f"{e}"
+            print(f"ai: [{mdl}] сеть: {last_err[:120]}")
+            continue
         if r.status_code < 400:
-            return r.json()["choices"][0]["message"]["content"]
+            try:
+                return r.json()["choices"][0]["message"]["content"]
+            except Exception as e:
+                last_err = f"не-JSON ответ ({e}): {r.text[:120]!r}"
+                print(f"ai: [{mdl}] {last_err}")
+                continue
         last_err = f"HTTP {r.status_code} [{mdl}]: {r.text[:160]}"
         print(f"ai: {last_err}")
     raise RuntimeError(last_err)
@@ -295,6 +305,8 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
       ranked: [{"t","cat","title","tags","keep","score10"}] по кандидатам;
       extras: до 3 моментов, найденных нейросетью на карте, без кандидатов.
     LAST_ENGINE = имя провайдера, если нейросеть реально ответила (иначе None).
+
+    Провайдеры перебираются по цепочке до первого успешного ответа.
     """
     global LAST_ENGINE
     LAST_ENGINE = None
@@ -304,92 +316,93 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
     result = _heuristic(wins)
     if not wins:
         return result, []
-    p = _pick()
-    if not p:
-        print("ai: провайдера нет -> эвристика")
-        return result, []
-    max_rows = 160 if p["name"] == "pollinations" else 320
-    body = PROMPT.format(title=title or "стрим", channel=channel,
-                         cats=", ".join(CATS),
-                         body=_build_body(wins, stream_map or [], max_rows))
-    raw = None
-    for attempt in (1, 2):
-        try:
-            if p["kind"] == "gemini":
-                raw = _ask_gemini(p["url"], p["key"], body, channel, title)
-            else:
-                raw = _ask_openai_style(p["url"], p["model"], p["key"],
-                                        body, channel, title,
-                                        aliases=p.get("aliases"))
-            break
-        except Exception as e:
-            if attempt == 1 and _rate_limited(e):
-                print(f"ai[{p['name']}]: лимит бесплатных запросов, жду 50 с...")
-                time.sleep(50)
-                continue
-            print(f"ai[{p['name']}/{p['model']}]: не удался ({e}) -> эвристика")
-            return result, []
-    verdicts, extras = _parse_any(raw)
-    if not verdicts:
-        print(f"ai[{p['name']}]: пустой/невалидный ответ -> эвристика")
-        return result, []
-    got = {int(x["i"]): x for x in verdicts
-           if x.get("i") is not None and 0 <= int(x["i"]) < len(wins)}
-    for i, base in enumerate(result):
-        x = got.get(i)
-        if not x:
+    for p in _providers():
+        max_rows = 160 if p["name"] == "pollinations" else 320
+        body = PROMPT.format(title=title or "стрим", channel=channel,
+                             cats=", ".join(CATS),
+                             body=_build_body(wins, stream_map or [], max_rows))
+        raw = None
+        for attempt in (1, 2):
+            try:
+                if p["kind"] == "gemini":
+                    raw = _ask_gemini(p["url"], p["key"], body, channel, title)
+                else:
+                    raw = _ask_openai_style(p["url"], p["model"], p["key"],
+                                            body, channel, title,
+                                            aliases=p.get("aliases"))
+                break
+            except Exception as e:
+                if attempt == 1 and _rate_limited(e):
+                    print(f"ai[{p['name']}]: лимит бесплатных запросов, жду 50 с...")
+                    time.sleep(50)
+                    continue
+                print(f"ai[{p['name']}/{p['model']}]: не удался ({str(e)[:160]})")
+                break
+        if raw is None:
+            continue                       # следующий провайдер цепочки
+        verdicts, extras = _parse_any(raw)
+        if not verdicts:
+            print(f"ai[{p['name']}]: пустой/невалидный ответ -> следующий провайдер")
             continue
-        if x.get("title"):
-            base["title"] = str(x["title"])[:60]
-        if x.get("tags"):
-            base["tags"] = _norm_tags(x["tags"])
-        if str(x.get("cat", "")).lower() in CATS:
-            base["cat"] = str(x["cat"]).lower()
-        if "keep" in x:
-            base["keep"] = bool(x["keep"])
-        try:
-            base["score10"] = max(0, min(10, int(float(x.get("score", 0)))))
-        except Exception:
-            pass
-    extras = _norm_extras(extras, wins)
-    LAST_ENGINE = p["name"]
-    print(f"ai[{p['name']}/{p['model']}]: вердикт по {len(got)}/{len(result)} "
-          f"кандидатам + {len(extras)} моментов с карты")
-    return result, extras
+        got = {int(x["i"]): x for x in verdicts
+               if x.get("i") is not None and 0 <= int(x["i"]) < len(wins)}
+        for i, base in enumerate(result):
+            x = got.get(i)
+            if not x:
+                continue
+            if x.get("title"):
+                base["title"] = str(x["title"])[:60]
+            if x.get("tags"):
+                base["tags"] = _norm_tags(x["tags"])
+            if str(x.get("cat", "")).lower() in CATS:
+                base["cat"] = str(x["cat"]).lower()
+            if "keep" in x:
+                base["keep"] = bool(x["keep"])
+            try:
+                base["score10"] = max(0, min(10, int(float(x.get("score", 0)))))
+            except Exception:
+                pass
+        extras = _norm_extras(extras, wins)
+        LAST_ENGINE = p["name"]
+        print(f"ai[{p['name']}/{p['model']}]: вердикт по {len(got)}/{len(result)} "
+              f"кандидатам + {len(extras)} моментов с карты")
+        return result, extras
+    print("ai: ни один провайдер не ответил -> эвристика")
+    return result, []
 
 # ---------- зрение: нейросеть смотрит кадры ----------
 
 def vision_review(sheet_paths: list, tile_paths: list, cands: list,
                   channel: str = "", title: str = "") -> list | None:
     """Кандидаты: [{"i","t","cat","title"}]. Возврат вердиктов по кадрам
-    [{"i","keep","score","cat","title"}] или None (зрение недоступно/ошибка)."""
-    p = _pick(vision=True)
-    if not p:
+    [{"i","keep","score","cat","title"}] или None (зрение недоступно/ошибка).
+    Vision-провайдеры перебираются по цепочке до первого успеха."""
+    if not sheet_paths and not tile_paths:
         return None
     body = "\n".join(json.dumps(
         {"i": c.get("i"), "t": int(c.get("t") or 0), "cat": c.get("cat") or "",
          "title": c.get("title") or ""}, ensure_ascii=False) for c in cands)
     text = PROMPT_VISION.format(title=title or "стрим", channel=channel, body=body)
     images = list(sheet_paths) + list(tile_paths)
-    if not images:
-        return None
-    print(f"vision[{p['name']}/{p['model']}]: отправляю {len(images)} изображений "
+    print(f"vision: отправляю {len(images)} изображений "
           f"(листов: {len(sheet_paths)}, кадров кандидатов: {len(tile_paths)})")
-    try:
-        if p["kind"] == "gemini":
-            raw = _ask_gemini(p["url"], p["key"], text, channel, title, images)
-        else:
-            raw = _ask_openai_style(p["url"], p["model"], p["key"], text,
-                                    channel, title, images)
-        v, _e = _parse_any(raw)
-        if not v:
-            print(f"vision[{p['name']}]: пустой ответ")
-            return None
-        print(f"vision[{p['name']}]: вердикт по {len(v)} кандидатам")
-        return v
-    except Exception as e:
-        print(f"vision[{p['name']}]: не удалось ({e}) -> остаётся текстовый вердикт")
-        return None
+    for p in (x for x in _providers() if x["vision"]):
+        try:
+            if p["kind"] == "gemini":
+                raw = _ask_gemini(p["url"], p["key"], text, channel, title, images)
+            else:
+                raw = _ask_openai_style(p["url"], p["model"], p["key"], text,
+                                        channel, title, images)
+            v, _e = _parse_any(raw)
+            if not v:
+                print(f"vision[{p['name']}]: пустой ответ -> следующий провайдер")
+                continue
+            print(f"vision[{p['name']}/{p['model']}]: вердикт по {len(v)} кандидатам")
+            return v
+        except Exception as e:
+            print(f"vision[{p['name']}]: не удалось ({str(e)[:140]}) -> следующий")
+    print("vision: ни один провайдер не смог — остаётся текстовый вердикт")
+    return None
 
 # ---------- применение вердикта ----------
 
