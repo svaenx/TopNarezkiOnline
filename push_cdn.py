@@ -13,6 +13,7 @@ content-type. Ветка cdn не трогает Pages (собирается т�
 - при разрастании истории (> SQUASH_GB) сплющивает ветку орфан-коммитом
 """
 import glob
+import json
 import os
 import shutil
 import subprocess
@@ -105,6 +106,21 @@ def main():
         if not os.path.exists(thumb):
             make_thumb(dst, thumb)
 
+    # ФАЙЛЫ, НА КОТОРЫЕ ССЫЛАЕТСЯ clips.json (карточки сайта), УДАЛЯТЬ НЕЛЬЗЯ:
+    # карточка с несуществующим файлом = 404 = «видео не грузится» на сайте.
+    # Раньше прореживание сортировало старые файлы по mtime, но клон ветки
+    # штампует всем одинаковый mtime -> сортировка вырождалась в алфавитную
+    # и убивала clip_01*, clip_02*... прямо из ленты сайта (баг 2026-12-24).
+    keep_refs: set = set()
+    try:
+        cj = json.load(open(os.path.join(os.getcwd(), "clips.json")))
+        for card in (cj.get("clips") or []):
+            f = os.path.basename(str(card.get("file") or ""))
+            if f:
+                keep_refs.add(f)
+    except Exception as e:
+        print(f"cdn: clips.json не прочитан ({e}) — защита карточек отключена")
+
     # держим последние KEEP_FILES клипов, старые вычищаем из ветки.
     # ВАЖНО: только что скопированные файлы НИКОГДА не удаляем. Клон ветки
     # штампует всем старым файлам свежий mtime (=сейчас), поэтому сортировка
@@ -112,8 +128,17 @@ def main():
     # именно их (баг: «cdn: изменений нет» при новых клипах).
     existing = sorted(
         (p for p in glob.glob(os.path.join(store, "clips", "*.mp4"))
-         if os.path.basename(p) not in new_names),
+         if os.path.basename(p) not in new_names
+         and os.path.basename(p) not in keep_refs),
         key=lambda p: (os.path.getmtime(p), os.path.basename(p)))
+    # карточки, которых нет в ветке (удалены старым багом) — чинит их следующий
+    # прогон, который их перезальёт из clips/; сообщаем, если такие есть
+    store_names = {os.path.basename(p)
+                   for p in glob.glob(os.path.join(store, "clips", "*.mp4"))}
+    gone = sorted(keep_refs - store_names - new_names)
+    if gone:
+        print(f"cdn: ВНИМАНИЕ, карточек сайта без файла в ветке: {len(gone)} "
+              f"(например {gone[0]})")
     removed = 0
     excess = max(0, len(existing) + len(new_names) - KEEP_FILES)
     for old in existing[:excess]:
@@ -123,10 +148,13 @@ def main():
         if os.path.exists(th):
             os.remove(th)
         removed += 1
-    # осиротевшие превью (клип удалён в прошлый раз, а thumb остался)
+    # осиротевшие превью (клип удалён в прошлый раз, а thumb остался);
+    # превью карточек сайта (keep_refs) не трогаем
     live_names = {os.path.basename(p) for p in glob.glob(os.path.join(store, "clips", "*.mp4"))}
+    ref_thumbs = {f.replace(".mp4", ".jpg") for f in keep_refs}
     for th in glob.glob(os.path.join(store, "thumbs", "*.jpg")):
-        if os.path.basename(th).replace(".jpg", ".mp4") not in live_names:
+        if (os.path.basename(th).replace(".jpg", ".mp4") not in live_names
+                and os.path.basename(th) not in ref_thumbs):
             os.remove(th)
 
     run(["git", "add", "-A"], cwd=store)

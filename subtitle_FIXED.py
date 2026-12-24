@@ -2,8 +2,9 @@
 """Субтитры: стили title/tiktok/peakcut/classic, ASS-burn через ffmpeg.
 
 Сильные стороны сохранены:
-- караоке по словам (\\k): ВСЁ ЖЁЛТОЕ (Primary и Secondary — жёлтые:
-  по просьбе пользователя каждая буква речи стримера — жёлтая), обводка чёрная
+- караоке по буквам (\\kf): НЕ сказанное — БЕЛОЕ, сказанное — ЖЁЛТОЕ
+  (Primary — жёлтый, Secondary — белый, подсветка едет слева направо),
+  обводка чёрная
 - чистка реплик: склейка мелких пауз, удаление микро-интервалов,
   схлопывание дублей
 - детектор музыки/шума — такие строки не сжигаются в клип
@@ -367,10 +368,12 @@ def _looks_like_music(text: str) -> bool:
 
 
 def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, extra_shields=""):
-    # ВСЁ ЖЁЛТЫМ (просьба пользователя: каждая буква речи стримера — жёлтая).
-    # Primary = произнесённое, Secondary = непроизнесённое — оба жёлтые.
-    primary = "&H0000FFFF"
-    yellow = "&H0000FFFF"
+    # КАРАОКЕ по буквам (просьба пользователя): непроизнесённый текст — БЕЛЫЙ,
+    # сказанный — ЖЁЛТЫЙ. Primary = цвет ПОСЛЕ подсветки (жёлтый),
+    # Secondary = ДО подсветки (белый). Тег \\kf заливает слово слева направо
+    # плавно — выглядит как «буквы желтеют одна за другой».
+    primary = "&H0000FFFF"     # жёлтый (ASS это BBGGRR: FFFF00 -> 00FFFF)
+    unsung = "&H00FFFFFF"      # белый — ещё не произнесено
     style_name = "TT"
     scale_y = float(sub_cfg.get("scale_y", 115) or 115)
     max_words = int(sub_cfg.get("max_words", 3) or 3)
@@ -428,7 +431,7 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
         "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, "
         "Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, "
         "Alignment, MarginL, MarginR, MarginV, Encoding\n"
-        f"Style: {style_name},{font},{fontsize},{primary},{yellow},&H00000000,&H00000000,"
+        f"Style: {style_name},{font},{fontsize},{primary},{unsung},&H00000000,&H00000000,"
         f"1,0,0,0,100,{scale_y},0,0,1,{outline},{shadow},2,{margin_l},{margin_r},{margin_v},204\n"
         "\n"
         "[Events]\n"
@@ -450,7 +453,7 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
             b = word_events[j + 1][0]
         dur_cs = max(2, int(round((b - a) * 100)))
         pre = "".join("{\\k0}" + ww + " " for ww in shown_words[:i])
-        cur = "{\\k" + str(dur_cs) + "}" + shown_words[i] + " "
+        cur = "{\\kf" + str(dur_cs) + "}" + shown_words[i] + " "
         post = " ".join(shown_words[i + 1:])
         text = (extra_shields or "") + pre + cur + post
         event_lines.append(f"Dialogue: 0,{_to_ass_time(a)},{_to_ass_time(b)},{style_name},,0,0,0,,{text}")

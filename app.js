@@ -957,7 +957,7 @@
 
   // --- плеер: офлайн-копия или поток с сервера ---------------------------------------
 
-  var player = { url: null, file: null, urlSrc: null };
+  var player = { url: null, file: null, urlSrc: null, rel: null, relTried: false };
 
   function closePlayer() {
     el.playerVideo.pause();
@@ -968,6 +968,8 @@
     try { el.playerVideo.load(); } catch (e) {}
     player.file = null;
     player.urlSrc = null;
+    player.rel = null;
+    player.relTried = false;
   }
 
   function openPlayer(item, rec) {
@@ -986,6 +988,8 @@
     }
     if (item.gh && item.url) {
       player.urlSrc = item.url;
+      player.rel = item.rel || "";
+      player.relTried = false;
       player.id = item.id;
       el.playerVideo.src = item.url;
       el.playerNote.textContent = "Играет с CDN — если тормозит, через мгновение закэширую на телефон";
@@ -1021,51 +1025,73 @@
 
   // --- фолбэк плеера: iOS Safari не играет файлы GitHub Releases напрямую
   // (Content-Disposition: attachment) — тогда качаем через fetch в blob
-  // и играем локально; прогресс виден в подписи плеера.
+  // и играем локально; прогресс виден в подписи плеера. Перебираем все
+  // источники по очереди (CDN -> Release): файл может 404-ить на одном из них.
   function ghBlobFallback() {
-    var url = player.urlSrc;
-    if (!url || player.url || player.blobBusy) return;
+    var cands = [];
+    if (player.urlSrc) cands.push(player.urlSrc);
+    if (player.rel && cands.indexOf(player.rel) < 0) cands.push(player.rel);
+    if (!cands.length || player.url || player.blobBusy) return;
     player.blobBusy = true;
+    var tryIdx = 0;
     el.playerNote.textContent = "Кэширую видео: 0%";
-    fetch(url).then(function (r) {
-      if (!r.ok) throw new Error("HTTP " + r.status);
-      var total = Number(r.headers.get("content-length") || 0);
-      if (!r.body || !total) return r.blob();
-      var reader = r.body.getReader(), chunks = [], got = 0;
-      return reader.read().then(function pump(res) {
-        if (res.done) return new Blob(chunks);
-        chunks.push(res.value);
-        got += res.value.byteLength;
-        el.playerNote.textContent = "Кэширую видео: "
-          + Math.min(99, Math.round(100 * got / total)) + "%";
-        return reader.read().then(pump);
+    function attempt() {
+      fetch(cands[tryIdx]).then(function (r) {
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        var total = Number(r.headers.get("content-length") || 0);
+        if (!r.body || !total) return r.blob();
+        var reader = r.body.getReader(), chunks = [], got = 0;
+        return reader.read().then(function pump(res) {
+          if (res.done) return new Blob(chunks);
+          chunks.push(res.value);
+          got += res.value.byteLength;
+          el.playerNote.textContent = "Кэширую видео: "
+            + Math.min(99, Math.round(100 * got / total)) + "%";
+          return reader.read().then(pump);
+        });
+      }).then(function (blob) {
+        player.blobBusy = false;
+        if (!player.urlSrc || el.player.hidden) return;   // плеер уже закрыли
+        if (player.url) URL.revokeObjectURL(player.url);
+        player.url = URL.createObjectURL(blob);
+        el.playerVideo.src = player.url;
+        el.playerNote.textContent = "Видео в кэше телефона — играет даже без сети";
+        try { el.playerVideo.play().catch(function () {}); } catch (e) {}
+        // тихо кладём офлайн-копию: следующий просмотр — мгновенно и без сети
+        if (player.id && blob.size <= OFFLINE_CAP) {
+          idbPut({
+            id: player.id, file: player.file, size: blob.size, ts: Date.now(),
+            channel: "", platform: "", blob: blob
+          }).then(updateBadge);
+        }
+      }).catch(function () {
+        tryIdx++;
+        if (tryIdx < cands.length && !player.url && !el.player.hidden) {
+          attempt();
+          return;
+        }
+        player.blobBusy = false;
+        if (!el.player.hidden) {
+          el.playerNote.textContent = "Видео не открылось — нажми «Скачать», файл сохранится в «Загруженное»";
+        }
       });
-    }).then(function (blob) {
-      player.blobBusy = false;
-      if (!player.urlSrc || el.player.hidden) return;   // плеер уже закрыли
-      if (player.url) URL.revokeObjectURL(player.url);
-      player.url = URL.createObjectURL(blob);
-      el.playerVideo.src = player.url;
-      el.playerNote.textContent = "Видео в кэше телефона — играет даже без сети";
-      try { el.playerVideo.play().catch(function () {}); } catch (e) {}
-      // тихо кладём офлайн-копию: следующий просмотр — мгновенно и без сети
-      if (player.id && blob.size <= OFFLINE_CAP) {
-        idbPut({
-          id: player.id, file: player.file, size: blob.size, ts: Date.now(),
-          channel: "", platform: "", blob: blob
-        }).then(updateBadge);
-      }
-    }).catch(function () {
-      player.blobBusy = false;
-      if (!el.player.hidden) {
-        el.playerNote.textContent = "Видео не открылось — нажми «Скачать», файл сохранится в «Загруженное»";
-      }
-    });
+    }
+    attempt();
   }
 
-  // Ошибка прямого воспроизведения -> blob-фолбэк (кроме офлайн-копии)
+  // Ошибка прямого воспроизведения -> пробуем запасной источник (Release),
+  // затем blob-фолбэк (кроме офлайн-копии)
   el.playerVideo.addEventListener("error", function () {
-    if (player.urlSrc && !player.url) ghBlobFallback();
+    if (player.urlSrc && !player.url) {
+      if (player.rel && !player.relTried) {
+        player.relTried = true;
+        el.playerNote.textContent = "CDN не отвечает — переключаю на запасной источник";
+        el.playerVideo.src = player.rel;
+        try { el.playerVideo.load(); } catch (e) {}
+        return;
+      }
+      ghBlobFallback();
+    }
   });
 
   function playerDownload() {

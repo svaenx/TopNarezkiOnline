@@ -1,22 +1,22 @@
 # -*- coding: utf-8 -*-
-"""Вертикальная нарезка 9:16: трекинг лица (YuNet) + баннер сверху.
+"""Вертикальная нарезка 9:16: СТЕК-МАКЕТ «стример сверху + игра снизу».
 
-Что делает make_vertical():
-1. Определяет «полезную зону» кадра (content box): чёрные полосы letterbox
-   и статичные поля в расчёт не берутся — камера больше не «улетает» в чёрное.
-2. Детект лица стримера (face_detection_yunet_2023mar.onnx) по кадрам раз в
-   секунду. Лицо выбирается с ПРЕЕМСТВЕННОСТЬЮ (близкое к предыдущему), а не
-   просто самое большое — случайные лица в игре/чате не сбивают кадр.
-3. Кривая кадрирования: медленная EMA + ОГРАНИЧЕНИЕ СКОРОСТИ перемещения
-   (примерно полширины окна в секунду) — когда стример двигает камеру, кадр
-   плавно едет за ним, а не «уносит» рывком.
-4. Нет лица (экран игры) — держим позицию 10 с, потом плавно к центру
-   полезной зоны.
-5. Баннер сверху: ТОЛЬКО @канал жёлтым (тематика и название момента не
-   показываются — по просьбе пользователя).
-6. Итог: 1080x1920, H.264 + faststart — готово для субтитров и TikTok.
+Что делает make_vertical() (по просьбе пользователя, макет 2026-12):
+1. Фон: размытая копия кадра закрывает весь холст 1080x1920.
+2. ВЕРХ (~900 px): СТРИМЕР «на весь экран» — область вебки находится
+   детектором лиц YuNet по кадрам клипа (крупное устойчивое лицо = вебка),
+   регион увеличивается до плеч и заливает верхнюю полосу целиком.
+   Вебка больше не пропадает и не улетает: это статичная полоса.
+3. НИЗ: ИГРА «на весь экран (по ширине)» — полный кадр стрима с обрезанной
+   верхней полосой оверлеев (алерты, кнопки), масштаб к ширине 1080 —
+   ничего важного по бокам не срезается, игра читается целиком.
+4. Баннер/автор/тематика СВЕРХУ УБРАНЫ — остались только субтитры (жгутся
+   отдельно в subtitle_FIXED.py, в зоне размытия под полосой игры).
+5. Нет лица во всём клипе (офсет без вебки) — полоса игры центрируется.
+6. Итог: 1080x1920, H.264 + faststart.
 
-Если cv2/модель недоступны — простой центр-кроп, нарезка не ломается.
+Если cv2/модель недоступны — упрощённый макет без полосы стримера,
+нарезка не ломается.
 """
 import os
 import subprocess
@@ -30,21 +30,15 @@ except Exception:                       # cv2 нет — работаем без
 
 TARGET_W, TARGET_H = 1080, 1920
 MODEL_NAME = "face_detection_yunet_2023mar.onnx"
-FONT_REL = os.path.join("assets", "fonts", "Montserrat-ExtraBold.ttf")
-BANNER_Y = 42
 
-YELLOW = (255, 212, 0)                  # BGR-нет, PIL RGB: (255,212,0)
-YELLOW_RGB = (255, 212, 0)
-WHITE_RGB = (245, 245, 245)
-PILL_RGB = (14, 14, 18)
+# --- стек-макет ---
+CAM_BAND_H = 900            # верхняя полоса: стример (вебка) «на весь экран»
+GAME_TOP_CUT_FRAC = 0.08    # срез верхней полосы оверлеев стрима в полосе игры
+GAME_BAND_GAP_Y = 900       # Y полосы игры (= CAM_BAND_H)
 
-EMA_KEEP = 0.82                         # вес прошлой позиции (плавность)
-HOLD_NO_FACE = 10.0                     # сколько секунд держать позицию без лица
-GLIDE_BACK = 15.0                       # секунд плавного возврата к центру
-RATE_PX_PER_SEC = 0.55                  # макс. скорость кадра (доли crop_w в сек)
-TOP_CUT_FRAC = 0.08                     # срезать верх исходного кадра: там живут
-#                                оверлеи стрима (алерты, кнопки «жми и вступай»),
-#                                которые висели в вертикальном клипе «лишним текстом»
+# Паддинг области вебки вокруг лица (лицо + плечи + фон комнаты)
+CAM_W_PAD = 3.4             # ширина региона = ширина лица * это
+CAM_H_PAD = 4.6             # высота региона = высота лица * это
 
 
 def _probe(path):
@@ -69,78 +63,14 @@ def _find_model():
     return ""
 
 
-def _find_font(size):
-    here = os.path.dirname(os.path.abspath(__file__))
-    for p in (os.path.join(here, FONT_REL), FONT_REL,
-              "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"):
-        if os.path.exists(p):
-            try:
-                from PIL import ImageFont
-                return ImageFont.truetype(p, size)
-            except Exception:
-                pass
-    from PIL import ImageFont
-    return ImageFont.load_default()
-
-
-# ---------- баннер ----------
-
-def build_banner(channel: str, title: str = "", out: str = "") -> str:
-    """Плашка 1080 px: ТОЛЬКО @канал жёлтым, скруглённая подложка.
-
-    По просьбе пользователя тематика/название момента на баннере НЕ
-    показываются (title принимается для совместимости вызовов, но
-    игнорируется). Пусто -> только @канал.
-    """
-    from PIL import Image, ImageDraw
-
-    os.makedirs(os.path.dirname(out) or ".", exist_ok=True)
-    name = "@" + (channel or "twitch").strip()
-    name = name[:24]
-    topic = ""                # тематика/название момента убраны по просьбе пользователя
-    if len(topic) > 42:
-        topic = topic[:41].rstrip() + "…"
-
-    f_name = _find_font(46)
-    f_topic = _find_font(38)
-    pad_x, pad_y = 34, 20
-    gap = 12
-
-    tmp = Image.new("RGBA", (8, 8))
-    d = ImageDraw.Draw(tmp)
-    nb = d.textbbox((0, 0), name, font=f_name)
-    tb = d.textbbox((0, 0), topic, font=f_topic) if topic else (0, 0, 0, 0)
-    w_name = nb[2] - nb[0]
-    w_topic = tb[2] - tb[0]
-
-    line_w = w_name + w_topic + (gap if w_topic else 0)
-    W = min(1040, line_w + pad_x * 2)
-    line_h = max(nb[3] - nb[1], tb[3] - tb[1] if topic else 0)
-    H = line_h + pad_y * 2 + (8 if w_topic else 0)
-
-    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle([0, 0, W - 1, H - 1], radius=H // 2,
-                        fill=PILL_RGB + (196,))
-    x = (W - line_w) // 2
-    cy = pad_y + (line_h - (nb[3] - nb[1])) // 2 - nb[1]
-    d.text((x, cy), name, font=f_name, fill=YELLOW_RGB + (255,))
-    if w_topic:
-        x2 = x + w_name + gap
-        cy2 = pad_y + (line_h - (tb[3] - tb[1])) // 2 - tb[1]
-        d.text((x2, cy2), topic, font=f_topic, fill=WHITE_RGB + (255,))
-    img.save(out)
-    return out
-
-
 # ---------- полезная зона кадра (letterbox) ----------
 
 def content_box(path: str, samples: int = 12) -> tuple:
     """Горизонтальный диапазон (x0, x1) «живого» контента в кадре.
 
     Чёрные полосы letterbox по краям (медиана яркости колонки < 14) отсекаются:
-    crop больше не попадает в чёрноту, когда стример смотрит видео с полями.
-    Не удалось определить — возвращается вся ширина (0, w).
+    полоса игры больше не попадает в чёрноту, когда стример смотрит видео
+    с полями. Не удалось определить — возвращается вся ширина (0, w).
     """
     w, h, dur = _probe(path)
     if not w or not h or cv2 is None:
@@ -189,14 +119,14 @@ def content_box(path: str, samples: int = 12) -> tuple:
         cap.release()
 
 
-# ---------- трекинг лица ----------
+# ---------- область вебки (детект лиц) ----------
 
-def face_centers(path: str, step: float = 1.0, max_samples: int = 300):
-    """[(t, rel_x 0..1)] центра лица стримера; лица нет -> rel_x None.
+def face_boxes(path: str, want: int = 10, max_tries: int = 40) -> list:
+    """[(x, y, w, h, conf)] крупных лиц на выборочных кадрах клипа.
 
-    Выбор лица с преемственностью: из «крупных» лиц (>=35% площади самого
-    крупного) берём то, что ближе к прошлой позиции — камера стримера не
-    «перескакивает» на случайные лица в игре, чате или на видео.
+    Сэмплируем равномерно по клипу; для стека-макета нужна СТАТИЧНАЯ область
+    вебки, поэтому просто собираем крупные лица — устойчивость выбирается
+    медианами в webcam_box().
     """
     model = _find_model()
     if cv2 is None or not model:
@@ -207,193 +137,144 @@ def face_centers(path: str, step: float = 1.0, max_samples: int = 300):
     try:
         fps = cap.get(cv2.CAP_PROP_FPS) or 25.0
         fps = max(fps, 1.0)
+        total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        if total <= 0:
+            return []
+        step_frames = max(1, int(round(2.0 * fps)))       # кадр раз в ~2 c
         det = None
-        step_frames = max(1, int(round(step * fps)))
-        out = []
-        prev_cx = None                    # прошлый центр выбранного лица (px)
+        boxes = []
         i = 0
-        while len(out) < max_samples:
-            ok = cap.grab()
-            if not ok:
+        tries = 0
+        while len(boxes) < want and tries < max_tries:
+            idx = i * step_frames
+            if idx >= total:
                 break
-            if i % step_frames:
-                i += 1
-                continue
-            ok, frame = cap.retrieve()
+            cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
+            ok, frame = cap.read()
+            i += 1
+            tries += 1
             if not ok or frame is None:
-                break
+                continue
             if det is None:
                 det = cv2.FaceDetectorYN.create(model, "",
                                                 (frame.shape[1], frame.shape[0]),
                                                 0.55, 0.3, 5000)
             det.setInputSize((frame.shape[1], frame.shape[0]))
             _, faces = det.detect(frame)
-            w_frame = frame.shape[1]
-            best = None
-            if faces is not None:
-                cands = []
-                for f in faces:
-                    if float(f[-1]) < 0.55:
-                        continue
-                    area = float(f[2]) * float(f[3])
-                    cx = float(f[0]) + float(f[2]) / 2.0
-                    cands.append((area, cx))
-                if cands:
-                    max_area = max(a for a, _ in cands)
-                    pool = [(a, cx) for a, cx in cands if a >= 0.35 * max_area]
-                    if prev_cx is not None:
-                        # преемственность: штраф за дальность от прошлой позиции
-                        def sc(item):
-                            a, cx = item
-                            d = abs(cx - prev_cx) / (0.22 * w_frame)
-                            return a / (1.0 + d * d)
-                        best = max(pool, key=sc)
-                    else:
-                        best = max(pool, key=lambda it: it[0])
-                    prev_cx = best[1]
-            out.append((i / fps, best[1] / w_frame if best else None))
-            i += 1
-        return out
+            if faces is None:
+                continue
+            for f in faces:
+                conf = float(f[-1])
+                if conf < 0.55:
+                    continue
+                fx, fy = float(f[0]), float(f[1])
+                fw, fh = float(f[2]), float(f[3])
+                if fw * fh < 0.004 * frame.shape[0] * frame.shape[1]:
+                    continue            # лица из чата/миниатюры не вебка
+                boxes.append((fx, fy, fw, fh, conf))
+        return boxes
+    except Exception as e:
+        print(f"vertical: детект лиц не удался ({e})")
+        return []
     finally:
         cap.release()
 
 
-def crop_curve(samples, dur, src_w, crop_w, cmd_step=0.4,
-               box=(0, None)):
-    """Список (t, x_left) для sendcmd: EMA + удержание + возврат к центру
-    полезной зоны + ОГРАНИЧЕНИЕ СКОРОСТИ (камера едет плавно, не «уносит»)."""
-    if dur <= 0:
-        return []
-    # box — КРАЯ полезного контента [x0, x1]; окно crop лежит в
-    # [x0, x1-crop_w]. box=(0,None) -> вся ширина кадра.
-    bx0, bx1 = box[0], (src_w if box[1] is None else box[1])
-    lo = float(max(0, bx0))
-    hi = float(max(bx1 - crop_w, lo))
-    center = (lo + hi) / 2.0
-    cur = None                       # EMA центра лица (px)
-    pts = []                         # (t, cur_x_center)
-    for t, rel in samples:
-        if rel is not None:
-            x = rel * src_w
-            cur = x if cur is None else cur * EMA_KEEP + x * (1 - EMA_KEEP)
-        pts.append((t, cur))
-    if not pts:
-        return []
+def webcam_box(path: str) -> tuple:
+    """Область вебки (x, y, w, h) по крупному устойчивому лицу, либо None.
 
-    def at(t):
-        prev = None
-        for tt, cx in pts:
-            if tt >= t - 1e-6:
-                return cx if cx is not None else (prev if prev is not None else None)
-            prev = cx if cx is not None else prev
-        return prev
-
-    raw = []
-    t = 0.0
-    hold_since = None
-    while t <= dur + 1e-6:
-        cx = at(t)
-        if cx is None:
-            # нет лица: держим последнюю позицию HOLD_NO_FACE c,
-            # потом плавно к центру полезной зоны (GLIDE_BACK c)
-            if hold_since is None:
-                hold_since = t
-            idle = t - hold_since
-            base = (pts[-1][1] if pts[-1][1] is not None else center) \
-                if any(p[1] is not None for p in pts) else center
-            k = min(1.0, max(0.0, (idle - HOLD_NO_FACE) / GLIDE_BACK))
-            cx = base * (1 - k) + center * k
-        else:
-            hold_since = None
-        raw.append((t, cx))
-        t += cmd_step
-    # ограничение скорости: кадр перемещается максимум RATE_PX_PER_SEC*crop_w/с
-    max_step = RATE_PX_PER_SEC * crop_w * cmd_step
-    out = []
-    prev_x = None
-    for t, cx in raw:
-        x_left = min(max(cx - crop_w / 2.0, lo), hi)
-        if prev_x is not None:
-            d = x_left - prev_x
-            if d > max_step:
-                x_left = prev_x + max_step
-            elif d < -max_step:
-                x_left = prev_x - max_step
-            x_left = min(max(x_left, lo), hi)
-        prev_x = x_left
-        out.append((t, int(round(x_left))))
-    # дедуп одинаковых соседних команд (меньше строк csv — быстрее sendcmd)
-    dedup = []
-    for k, (t, x) in enumerate(out):
-        if dedup and k + 1 < len(out) and out[k + 1][1] == x:
-            continue
-        dedup.append((t, x))
-    if dedup and dedup[-1][1] != out[-1][1]:
-        dedup.append(out[-1])
-    return dedup
+    Из всех детекций берём «кластер крупнейших» (>= 45% площади самого
+    крупного лица) и строим по нему медианные координаты — случайные лица
+    в игре/на заставках не сбивают регион. Регион расширяется до плеч.
+    """
+    boxes = face_boxes(path)
+    if not boxes:
+        return None
+    w, h, dur = _probe(path)
+    if not w or not h:
+        return None
+    max_area = max(b[2] * b[3] for b in boxes)
+    cluster = [b for b in boxes if b[2] * b[3] >= 0.45 * max_area]
+    fx = float(np.median([b[0] + b[2] / 2 for b in cluster]))
+    fy = float(np.median([b[1] + b[3] / 2 for b in cluster]))
+    fw = float(np.median([b[2] for b in cluster]))
+    fh = float(np.median([b[3] for b in cluster]))
+    reg_w = int(min(max(fw * CAM_W_PAD, 0.24 * w), 0.62 * w))
+    reg_h = int(min(max(fh * CAM_H_PAD, 0.30 * h), 0.66 * h))
+    x0 = int(max(0, min(fx - reg_w / 2, w - reg_w)))
+    y0 = int(max(0, min(fy - reg_h / 2, h - reg_h)))
+    print(f"vertical: вебка найдена ({len(cluster)} кадры), регион "
+          f"{reg_w}x{reg_h}+{x0}+{y0} из {w}x{h}")
+    return x0, y0, reg_w, reg_h
 
 
 # ---------- основной вход ----------
 
 def make_vertical(src: str, channel: str = "", title: str = "",
                   out: str = "") -> str:
-    """Горизонтальный клип -> вертикальный 1080x1920 с баннером.
-
-    title — название МОМЕНТА (от нейросети); тематика стрима не показывается.
+    """Горизонтальный клип -> вертикальный 1080x1920: СТРИМЕР СВЕРХУ,
+    ИГРА СНИЗУ. channel/title принимаются для совместимости вызовов,
+    но больше НЕ рисуются на видео (только субтитры, без баннера).
     """
     w, h, dur = _probe(src)
     if not w or not h:
         return src
     out = out or (src[:-4] + ".v.mp4" if src.lower().endswith(".mp4") else src + ".v.mp4")
-    # верхний срез: убираем полосу с оверлеями стрима, остальное — 9:16
-    crop_h = max(int(h * (1 - TOP_CUT_FRAC)), h * 3 // 4)
-    crop_w = min(int(round(crop_h * 9 / 16)), w)
-    top = h - crop_h
-
     tmp_dir = os.path.dirname(out)
     os.makedirs(tmp_dir, exist_ok=True)
 
-    # Баннер
-    banner = os.path.join(tmp_dir, f"banner_{os.path.basename(src)}.png")
-    try:
-        build_banner(channel, title, banner)
-    except Exception as e:
-        print(f"vertical: баннер не собран ({e})")
-        banner = ""
+    # --- полоса игры: полный кадр минус верхняя полоса оверлеев ---
+    cut = int(h * GAME_TOP_CUT_FRAC)
+    gh = h - cut
+    # letterbox: если по бокам чёрные полосы — игра «живёт» в content box
+    gx, gw = 0, w
+    if cv2 is not None and _find_model():
+        bx0, bx1 = content_box(src)
+        if bx1 > bx0:
+            gx, gw = bx0, bx1 - bx0
+    # высота полосы игры: полный кадр (обрезанный сверху) масштабом к ширине
+    gm_h = max(2, int(round(TARGET_W * gh / max(gw, 1) / 2)) * 2)
+    gm_h = min(gm_h, TARGET_H - CAM_BAND_H - 40)
 
-    # Кривая кадра (sendcmd) — только если есть cv2, модель и смысл
-    box = content_box(src) if (cv2 is not None and _find_model()) else (0, None)
-    box = (box[0], box[1] if box[1] is not None else None)
-    samples = face_centers(src) if (cv2 is not None and _find_model()) else []
-    cmds_csv = ""
-    if samples:
-        curve = crop_curve(samples, dur, w, crop_w, box=box)
-        bx0, bx1 = box[0], (box[1] if box[1] is not None else w)
-        mid_default = int((w - crop_w) / 2)
-        if len(curve) >= 3 and any(abs(x - mid_default) > crop_w * 0.12
-                                   for _, x in curve):
-            cmds_csv = os.path.join(tmp_dir, f"cmds_{os.path.basename(src)}.csv")
-            with open(cmds_csv, "w") as f:
-                for t, x in curve:
-                    f.write(f"{t:.2f} crop x {x};\n")
+    # --- область вебки ---
+    cam = None
+    if cv2 is not None and _find_model() and w / h > 1.05:
+        try:
+            cam = webcam_box(src)
+        except Exception as e:
+            print(f"vertical: вебка не определена ({e})")
 
-    pre = f"sendcmd=f={cmds_csv}," if cmds_csv else ""
-    fc = (f"[0:v]{pre}crop=w={crop_w}:h={crop_h}:x={int((w - crop_w) / 2)}:y={top},"
-          f"scale={TARGET_W}:{TARGET_H}:flags=lanczos[base]")
-    if banner:
-        fc += f";[1:v]format=rgba[ban];[base][ban]overlay=(W-w)/2:{BANNER_Y}[v]"
-        maps = ["-map", "[v]", "-map", "0:a?"]
-        inputs = ["-i", src, "-i", banner]
+    # --- граф фильтров ---
+    parts = []
+    if cam:
+        parts.append("[0:v]split=3[bsrc][csrc][gsrc]")
     else:
-        fc += "[v]"
-        maps = ["-map", "[v]", "-map", "0:a?"]
-        inputs = ["-i", src]
+        parts.append("[0:v]split=2[bsrc][gsrc]")
+    parts.append("[bsrc]scale=270:480:force_original_aspect_ratio=increase,"
+                 "crop=270:480,boxblur=5:1,scale=%d:%d,eq=brightness=-0.05[bg]"
+                 % (TARGET_W, TARGET_H))
+    if cam:
+        parts.append("[csrc]crop=%d:%d:%d:%d,scale=%d:%d:force_original_aspect_ratio="
+                     "increase,crop=%d:%d[cam]" % (cam[2], cam[3], cam[0], cam[1],
+                                                   TARGET_W, CAM_BAND_H,
+                                                   TARGET_W, CAM_BAND_H))
+    parts.append("[gsrc]crop=%d:%d:%d:%d,scale=%d:%d[gm]" % (gw, gh, gx, cut,
+                                                             TARGET_W, gm_h))
+    if cam:
+        parts.append("[bg][cam]overlay=0:0[b1]")
+        parts.append("[b1][gm]overlay=0:%d[v]" % GAME_BAND_GAP_Y)
+    else:
+        gy = int((TARGET_H - gm_h) * 0.42)          # чуть выше центра
+        parts.append("[bg][gm]overlay=0:%d[v]" % gy)
+    fc = ";".join(parts)
 
-    cmd = ["ffmpeg", "-y", "-loglevel", "error"] + inputs + [
-        "-filter_complex", fc] + maps + [
-        "-c:v", "libx264", "-preset", "fast", "-crf", "26", "-r", "30",
-        "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "copy", out]
-    r = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+    cmd = ["ffmpeg", "-y", "-loglevel", "error", "-i", src,
+           "-filter_complex", fc,
+           "-map", "[v]", "-map", "0:a?",
+           "-c:v", "libx264", "-preset", "fast", "-crf", "26", "-r", "30",
+           "-pix_fmt", "yuv420p", "-movflags", "+faststart", "-c:a", "copy", out]
+    timeout = int(min(3300, max(900, dur * 45)))
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
     if r.returncode != 0 or not os.path.exists(out) or os.path.getsize(out) < 100_000:
         print(f"vertical: ffmpeg fail {r.stderr[-300:]}")
         return src
@@ -401,25 +282,20 @@ def make_vertical(src: str, channel: str = "", title: str = "",
     try:
         os.replace(out, src)
         final = src
-        if banner and os.path.exists(banner):
-            os.remove(banner)
-        if cmds_csv and os.path.exists(cmds_csv):
-            os.remove(cmds_csv)
     except Exception:
         pass
     return final
 
 
 def verticalize(paths, channel: str = "", titles=None):
-    """paths -> вертикальные. titles: название момента для каждого клипа
-    (список той же длины; None -> только @канал)."""
+    """paths -> вертикальные (стек-макет). titles игнорируются: баннеров
+    больше нет — только субтитры (совместимость вызовов)."""
     if isinstance(titles, str):                 # совместимость со старым вызовом
         titles = [titles]
     done = []
     for i, p in enumerate(paths):
-        t = (titles[i] if titles and i < len(titles) else "") or ""
         try:
-            done.append(make_vertical(p, channel, t))
+            done.append(make_vertical(p, channel, ""))
         except Exception as e:
             print(f"vertical {os.path.basename(p)}: {e} — остаётся как есть")
             done.append(p)

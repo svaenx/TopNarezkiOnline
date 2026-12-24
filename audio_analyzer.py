@@ -155,17 +155,18 @@ def pick_clips(moments: list[dict], rms: np.ndarray | None = None) -> list[dict]
     clips = []
     for m in moments:
         # логические границы от нейросети (sin = сек до пика, sout = сек после):
-        # клип открывается с завязки и закрывается на развязке, без обрывов
+        # клип открывается с завязки и закрывается на развязке, без обрывов.
+        # Длинные клипы разрешены (до ~30 мин по решению нейросети)
         before = CLIP_BEFORE_SEC
         after = CLIP_AFTER_SEC
         if m.get("ai_sin") is not None:
             try:
-                before = float(min(90.0, max(5.0, float(m["ai_sin"]))))
+                before = float(min(600.0, max(5.0, float(m["ai_sin"]))))
             except Exception:
                 pass
         if m.get("ai_sout") is not None:
             try:
-                after = float(min(120.0, max(10.0, float(m["ai_sout"]))))
+                after = float(min(1200.0, max(10.0, float(m["ai_sout"]))))
             except Exception:
                 pass
         start, end = max(0, m["t"] - before), m["t"] + after
