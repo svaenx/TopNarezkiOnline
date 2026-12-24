@@ -434,8 +434,17 @@ def process_twitch_vod(url: str):
                                 [(c.get("ai_title") or "") for c in clips])
         except Exception as e:
             print(f"vertical: пропущен ({e})")
-    # whisper только по коротким клипам (в ~20 раз быстрее полной транскрипции)
-    words = transcribe_clip_words(paths, clips)
+        try:
+            from banner_github import bannerize
+            # РЕЧЬ транскрибируем ДО баннера (голос рекламы не попадёт в субтитры),
+            # баннер поверх, субтитры жжём последними — они всегда поверх баннера
+            words = transcribe_clip_words(paths, clips)
+            paths = bannerize(paths)          # RubUP в середине, со звуком
+        except Exception as e:
+            print(f"banner: пропущен ({e})")
+            words = transcribe_clip_words(paths, clips)
+    else:
+        words = transcribe_clip_words(paths, clips)
     add_subtitles(paths, words, clips)
     _stage("вертикализация+субтитры")
     publish_site(paths, clips, words, vid, url, login, title)
@@ -567,7 +576,13 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
                             [(c.get("ai_title") or "") for c in clips])
     except Exception as e:
         print(f"vertical: пропущен ({e})")
-    words = transcribe_clip_words(paths, clips)
+    try:
+        from banner_github import bannerize
+        words = transcribe_clip_words(paths, clips)   # речь до баннера
+        paths = bannerize(paths)              # RubUP в середине, со звуком
+    except Exception as e:
+        print(f"banner: пропущен ({e})")
+        words = transcribe_clip_words(paths, clips)
     add_subtitles(paths, words, clips)
     # на карточки сайта — времена ОТ НАЧАЛА СТРИМА (как у VODов)
     for c in clips:

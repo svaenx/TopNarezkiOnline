@@ -372,17 +372,24 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
     # сказанный — ЖЁЛТЫЙ. Primary = цвет ПОСЛЕ подсветки (жёлтый),
     # Secondary = ДО подсветки (белый). Тег \\kf заливает слово слева направо
     # плавно — выглядит как «буквы желтеют одна за другой».
+    #
+    # Событие = ЧАНК из max_words слов (как в референсе: 1-3 слова на экране):
+    #   сказанные слова  -> {\\k0}        — жёлтые сразу
+    #   будущие слова    -> {\\kf99999}   — заливка не успевает, остаются БЕЛЫМИ
+    # (раньше будущие слова шли БЕЗ тега \\k: libass рисует их сразу в
+    #  PrimaryColour — подсветка не выглядела караоке)
     primary = "&H0000FFFF"     # жёлтый (ASS это BBGGRR: FFFF00 -> 00FFFF)
     unsung = "&H00FFFFFF"      # белый — ещё не произнесено
     style_name = "TT"
     scale_y = float(sub_cfg.get("scale_y", 115) or 115)
-    max_words = int(sub_cfg.get("max_words", 3) or 3)
-    max_lines = int(sub_cfg.get("max_lines", 1) or 1)
-    fontsize = int(sub_cfg.get("fontsize", 64) or 64)
+    max_words = max(1, int(sub_cfg.get("max_words", 3) or 3))
+    fontsize = int(sub_cfg.get("fontsize", 72) or 72)
     margin_l = int(sub_cfg.get("margin_l", 48) or 48)
     margin_r = int(sub_cfg.get("margin_r", 48) or 48)
-    margin_v = int(sub_cfg.get("margin_v", 220) or 220)
-    outline = int(sub_cfg.get("outline", 3) or 3)
+    # позиция по РЕФЕРЕНСУ: на границе полос стример/игра (низ текста
+    # y ~ 960 на холсте 1920) — Alignment=2, MarginV = 1920 - 960
+    margin_v = int(sub_cfg.get("margin_v", 960) or 960)
+    outline = int(sub_cfg.get("outline", 4) or 4)
     shadow = int(sub_cfg.get("shadow", 0) or 0)
     max_word_ms = int(sub_cfg.get("max_word_ms", 900) or 900)
     events = []
@@ -397,7 +404,6 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
         seg_end = float(seg.end)
         words = _words_and_seps(text)
         word_starts = []
-        pending_sep = ""
         shown_words = []
         t = seg_start
         for kind, val in words:
@@ -406,17 +412,12 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
                 if not w:
                     continue
                 w = w.upper()
-                word_starts.append((t, w))
+                word_starts.append(t)
                 shown_words.append(w)
                 t += max(0.12, min(2.0, len(w) * 0.06))
-                pending_sep = ""
-            else:
-                sep = val.strip()
-                if sep:
-                    pending_sep = " "
         if not shown_words:
             continue
-        seg_end = max(seg_end, word_starts[-1][0] + max(0.10, min(0.25, len(shown_words[-1]) * 0.03)))
+        seg_end = max(seg_end, word_starts[-1] + max(0.10, min(0.25, len(shown_words[-1]) * 0.03)))
         events.append((seg_start, seg_end, shown_words, word_starts))
         shown_any = True
     if not shown_any:
@@ -437,25 +438,41 @@ def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, e
         "[Events]\n"
         "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n"
     )
-    event_lines = []
-    # собираем пособытийно (по слову) и УБИРАЕМ перекрытия: если конец события
-    # вылезает за начало следующего, libass рисует их стопкой — гигантский
-    # блок субтитров (баг из примера пользователя)
-    word_events = []
+    # события ПО СЛОВАМ со скользящим окном из 3 слов (как в референсе):
+    #   [сказанное -> {\k0} ЖЁЛТОЕ] [текущее -> {\kf dur} заливается
+    #    белое->жёлтое по буквам] [будущее -> {\kf99999} БЕЛОЕ]
+    # конец события = начало следующего (перекрытия запрещены: libass
+    # рисует события стопкой — гигантский блок субтитров)
+    word_events = []           # (a, b, i, shown_words)
     for seg_start, seg_end, shown_words, word_starts in events:
-        for i, (a, w) in enumerate(word_starts):
-            b = word_starts[i + 1][0] if i + 1 < len(word_starts) else seg_end
-            b = min(b, a + max_word_ms / 1000.0)
-            word_events.append((a, b, shown_words, i))
+        n = len(shown_words)
+        for i in range(n):
+            a = word_starts[i]
+            b = (word_starts[i + 1] if i + 1 < n else seg_end)
+            b = min(b, a + max_word_ms / 1000.0 + 0.6)
+            word_events.append((a, b, i, shown_words))
     word_events.sort(key=lambda e: (e[0], e[1]))
-    for j, (a, b, shown_words, i) in enumerate(word_events):
+    for j, (a, b, i, ws) in enumerate(word_events):
         if j + 1 < len(word_events) and b > word_events[j + 1][0]:
             b = word_events[j + 1][0]
+        word_events[j] = (a, b, i, ws)
+    event_lines = []
+    for j, (a, b, i, ws) in enumerate(word_events):
+        if b <= a:
+            b = a + 0.4
+        n = len(ws)
+        lo, hi = max(0, i - 1), min(n, i + 2)
+        parts_txt = []
         dur_cs = max(2, int(round((b - a) * 100)))
-        pre = "".join("{\\k0}" + ww + " " for ww in shown_words[:i])
-        cur = "{\\kf" + str(dur_cs) + "}" + shown_words[i] + " "
-        post = " ".join(shown_words[i + 1:])
-        text = (extra_shields or "") + pre + cur + post
+        for k in range(lo, hi):
+            w = ws[k]
+            if k < i:
+                parts_txt.append("{\\k0}" + w)                # сказано — жёлтое
+            elif k == i:
+                parts_txt.append("{\\kf" + str(dur_cs) + "}" + w)  # заливается
+            else:
+                parts_txt.append("{\\kf99999}" + w)           # будущее — белое
+        text = (extra_shields or "") + " ".join(parts_txt)
         event_lines.append(f"Dialogue: 0,{_to_ass_time(a)},{_to_ass_time(b)},{style_name},,0,0,0,,{text}")
     ass = header + "\n".join(event_lines) + "\n"
     with open(out_path, "w", encoding="utf-8") as f:
