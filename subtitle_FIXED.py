@@ -2,8 +2,8 @@
 """Субтитры: стили title/tiktok/peakcut/classic, ASS-burn через ffmpeg.
 
 Сильные стороны сохранены:
-- караоке по словам (\\k): произнесённое — белый (PrimaryColour),
-  непроизнесённое — жёлтый (SecondaryColour), обводка чёрная
+- караоке по словам (\\k): ВСЁ ЖЁЛТОЕ (Primary и Secondary — жёлтые:
+  по просьбе пользователя каждая буква речи стримера — жёлтая), обводка чёрная
 - чистка реплик: склейка мелких пауз, удаление микро-интервалов,
   схлопывание дублей
 - детектор музыки/шума — такие строки не сжигаются в клип
@@ -367,8 +367,9 @@ def _looks_like_music(text: str) -> bool:
 
 
 def _build_tiktok_ass(segs, out_path, sub_cfg, font, fontfile, line_max_chars, extra_shields=""):
-    # Primary = белый (произнесённое), Secondary = жёлтый (караоке-заливка)
-    primary = "&H00FFFFFF"
+    # ВСЁ ЖЁЛТЫМ (просьба пользователя: каждая буква речи стримера — жёлтая).
+    # Primary = произнесённое, Secondary = непроизнесённое — оба жёлтые.
+    primary = "&H0000FFFF"
     yellow = "&H0000FFFF"
     style_name = "TT"
     scale_y = float(sub_cfg.get("scale_y", 115) or 115)

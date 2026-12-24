@@ -15,18 +15,20 @@ keep, оценка 0-10, цепляющее русское название и �
 выбрать до 3 моментов прямо с карты (extra), которых нет среди кандидатов.
 
 Провайдеры (первый доступный побеждает, перебор до первого успеха):
-1. Pollinations        — без ключей (text.pollinations.ai), только текст; идёт
-                         ПЕРВЫМ, чтобы беречь дневную квоту OpenRouter для зрения.
-2. OPENROUTER_API_KEY  — бесплатный тариф (50 запросов/день на весь ключ):
-   • текст:  openrouter/free (роутер на живые бесплатные модели) + алиасы;
+1. OPENROUTER_API_KEY — бесплатный тариф (50 запросов/день на весь ключ):
+   • текст: z-ai/glm-5.3 + запасные nemotron/openrouter/free. Идёт ПЕРВЫМ,
+     пока бюджета >= 3: Pollinations оценивает только часть кандидатов
+     (в продакшене 3/26) — вердикт получается неполный и слабый.
    • зрение: particle-ai/particle-1:free + алиасы (gemma-4-31b, nemotron-3.5-super-vl,
      gemma-4-26b). Дневной лимит AI_DAILY_LIMIT считается в state.json
-     (ai_budget) — бюджет экономится под vision-вызовы (нейросеть СМОТРИТ).
+     (ai_budget) — текст 1 запрос + зрение 1 запрос на прогон, при остатке
+     < 3 текст уходит на бесплатный Pollinations, зрение сохраняется.
    • видео-файлы (mp4) на бесплатном тарифе ЗАКРЫТЫ (нужен баланс $1) —
      смотрим КАДРЫ (раскадровка + крупные кадры кандидатов), это бесплатно.
+2. Pollinations        — без ключей (text.pollinations.ai), только текст;
+                         запасной, когда бюджет OpenRouter исчерпан.
 3. GEMINI_API_KEY      — Google AI Studio (если пользователь получит ключ):
-                         gemini-2.0-flash, зрение, свой лимит — тогда OpenRouter
-                         расходуется меньше.
+                         gemini-2.0-flash, зрение, свой лимит.
 4. Без сети            — эвристика по ключевым словам (как раньше).
 
 Важно: GitHub Models (бесплатная нейросеть через GITHUB_TOKEN) GitHub закрыл
@@ -133,35 +135,44 @@ def budget_spend(n: int = 1) -> None:
 
 # ---------- провайдеры ----------
 
-# бесплатные vision-модели OpenRouter (перебор алиасов: у бесплатных моделей
-# бывает rate-limit upstream — идём к следующей), проверены 2026-12-23
+# бесплатные модели OpenRouter (проверены 2026-12-24 через /api/v1/models):
+# у бесплатных моделей бывает rate-limit upstream — идём к следующей по алиасам
 _OR_VISION = ["particle-ai/particle-1:free", "google/gemma-4-31b-it:free",
               "nvidia/nemotron-3.5-super-vl:free", "google/gemma-4-26b-a4b-it:free",
               "openrouter/free"]
-_OR_TEXT = ["openrouter/free", "z-ai/glm-5.3:free",
-            "nvidia/nemotron-3-ultra-550b-a55b:free"]
+# текстовые: сначала обычные instruct-модели, reasoning (медленные, жгут
+# max_tokens на размышления) и роутер openrouter/free — в конце
+_OR_TEXT = ["z-ai/glm-5.3:free", "nvidia/nemotron-3-ultra-550b-a55b:free",
+            "nvidia/nemotron-3.5-lightning:free", "openrouter/free"]
 
 
 def _providers() -> list:
     gem = os.environ.get("GEMINI_API_KEY", "").strip()
     ork = os.environ.get("OPENROUTER_API_KEY", "").strip()
-    out = []
-    # Pollinations первым: без квоты, бережём OpenRouter-бюджет под зрение
-    out.append({"name": "pollinations", "kind": "openai",
-                "url": "https://text.pollinations.ai/openai",
-                "model": "openai-fast", "key": "", "vision": False,
-                "aliases": ["openai-fast", "openai", "gpt-4o-mini"]})
-    if ork and budget_left() > 0:
+    poll = {"name": "pollinations", "kind": "openai",
+            "url": "https://text.pollinations.ai/openai",
+            "model": "openai-fast", "key": "", "vision": False,
+            "aliases": ["openai-fast", "openai", "gpt-4o-mini"]}
+    if not ork or budget_left() <= 0:
+        out = [poll]
+    else:
         or_url = "https://openrouter.ai/api/v1/chat/completions"
-        out.append({"name": "openrouter", "kind": "openai", "url": or_url,
-                    "model": os.environ.get("OPENROUTER_MODEL", _OR_TEXT[0]),
-                    "aliases": _OR_TEXT,
-                    "key": ork, "vision": False})
-        out.append({"name": "openrouter-vision", "kind": "openai", "url": or_url,
-                    "model": os.environ.get("OPENROUTER_VISION_MODEL",
-                                            _OR_VISION[0]),
-                    "aliases": _OR_VISION,
-                    "key": ork, "vision": True})
+        or_text = {"name": "openrouter", "kind": "openai", "url": or_url,
+                   "model": os.environ.get("OPENROUTER_MODEL", _OR_TEXT[0]),
+                   "aliases": _OR_TEXT, "key": ork, "vision": False}
+        or_vis = {"name": "openrouter-vision", "kind": "openai", "url": or_url,
+                  "model": os.environ.get("OPENROUTER_VISION_MODEL",
+                                          _OR_VISION[0]),
+                  "aliases": _OR_VISION, "key": ork, "vision": True}
+        if budget_left() >= 3:
+            # ключ есть и бюджета хватает (текст 1 + зрение 1 запрос):
+            # КАЧЕСТВО ОТБОРА важнее — текст OpenRouter ПЕРВЫМ,
+            # Pollinations (он отвечает лишь по нескольким кандидатам
+            # из 26 — наблюдалось в продакшене) — запасной.
+            out = [or_text, poll, or_vis]
+        else:
+            # мало бюджета: текст бесплатно, остаток бережём под зрение
+            out = [poll, or_text, or_vis]
     if gem:
         out.append({"name": "gemini", "kind": "gemini", "url": GEMINI_URL,
                     "model": "gemini-2.0-flash", "key": gem, "vision": True})
@@ -291,7 +302,9 @@ PROMPT = """Ты главный редактор нарезок стримов. 
 
 Задача: найти ТОЛЬКО самые яркие моменты ({cats}). Момент скучный
 (вкачка, фарм, тишина, рутина, афк) -> keep=false. score 0-10 — насколько
-момент смешной/яркий/хайповый. Для КАЖДОГО кандидата i верни cat (одна из
+момент смешной/яркий/хайповый. ВАЖНО: верни вердикт по КАЖДОМУ кандидату
+из списка, не пропуская ни одного (i идут подряд от 0). Для КАЖДОГО
+кандидата i верни cat (одна из
 {cats}), keep, score, title (цепляющее русское название до 45 символов, без
 кавычек), tags (2-4 хэштега на русском без решётки), sin (сколько СЕКУНД ДО
 пика начинается событие: 5-40 — клип должен начинаться с ЗАВЯЗКИ, а не с
@@ -471,6 +484,13 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
             continue
         got = {int(x["i"]): x for x in verdicts
                if x.get("i") is not None and 0 <= int(x["i"]) < len(wins)}
+        # слабое покрытие: модель оценила меньше половины кандидатов —
+        # вердикт неполный, остальное добирала бы эвристика (в продакшене
+        # Pollinations дал 3/26) -> пробуем следующего провайдера
+        if len(got) * 2 < len(wins):
+            print(f"ai[{p['name']}]: покрытие {len(got)}/{len(wins)} кандидатов "
+                  f"— слабо, пробую следующего провайдера")
+            continue
         for i, base in enumerate(result):
             x = got.get(i)
             if not x:
