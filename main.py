@@ -685,4 +685,8 @@ def run_pipeline(targets: str, skip_vods: tuple = ()):
     return processed
 
 if __name__ == "__main__":
+    # предохранитель: молчащий сокет (120 с без ответа) рвётся сам —
+    # прогон падает с ошибкой вместо вечного висения (см. watcher.py)
+    import socket as _socket
+    _socket.setdefaulttimeout(120)
     run_pipeline(sys.argv[1] if len(sys.argv) > 1 else "")

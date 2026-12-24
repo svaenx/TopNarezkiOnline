@@ -18,12 +18,14 @@
   var LS_FEEDBACK = "sc.feedback";       // оценки «Интересно/Скучно» до синхронизации
   var LS_REQUESTS = "sc.requests";       // «Ещё отсюда» — запросы нарезки соседних минут
   var LS_HIDDEN = "sc.hidden";           // клипы, скрытые крестиком на карточке
+  var LS_CHFILTER = "sc.chfilter";       // фильтр ленты по каналу
   var OFFLINE_CAP = 150 * 1024 * 1024;   // офлайн-копия: не сохраняем файлы больше 150 МБ
 
   var state = {
     server: null,          // базовый адрес сервера, напр. http://192.168.1.5:8765
     clips: [],             // последний ответ /api/clips (или clips.json в GitHub-режиме)
     downloaded: {},        // { id: {file, size, ts} } для текущего сервера
+    chFilter: "",          // фильтр ленты: показывать только канал X
     knownIds: {},          // уже показанные карточки (для анимации «новый»)
     lastStatus: {},        // последний ответ /api/status (каналы + TikTok)
     online: false,
@@ -45,6 +47,7 @@
     mixNoteEmpty: $("mix-note-empty"),
     skeleton: $("skeleton"),
     liveStrip: $("live-strip"),
+    aiBanner: $("ai-banner"),
     freshLine: $("fresh-line"),
     connPill: $("conn-pill"), connText: $("conn-text"),
     dlCorner: $("dl-corner"), dlBadge: $("dl-badge"),
@@ -66,6 +69,7 @@
     pushStatus: $("push-status"),
     btnChannels: $("btn-channels"), channels: $("channels"),
     channelsBackdrop: $("channels-backdrop"), channelsClose: $("channels-close"),
+    chFilter: $("ch-filter"),
     inpChannel: $("inp-channel"), btnAddChannel: $("btn-add-channel"),
     addChStatus: $("add-channel-status"), channelList: $("channel-list"),
     btnSync: $("btn-sync"), syncCode: $("sync-code"),
@@ -318,7 +322,7 @@
     var ch = String(clip.channel || clip.display || "").toLowerCase()
       .replace(/[^a-z0-9]/g, "");
     if (ch) tags.push(ch);
-    tags.push(clip.platform === "youtube" ? "youtube" : "twitch");
+    tags.push("twitch");
     tags = tags.concat(["рек", "рекомендации", "fyp", "foryou", "стрим", "клипы"]);
     var seen = {}, out = [];
     tags.forEach(function (t) {
@@ -482,8 +486,45 @@
 
   function visibleClips() {
     return state.clips.filter(function (c) {
-      return !isDownloaded(c.id) && !isHidden(c.id);
+      if (isDownloaded(c.id) || isHidden(c.id)) return false;
+      if (state.chFilter && String(c.channel || "") !== state.chFilter) return false;
+      return true;
     });
+  }
+
+  // --- фильтр ленты по каналу: чипы над карточками, один тап — только свой стример
+
+  function renderChFilter() {
+    var box = el.chFilter;
+    if (!box) return;
+    var names = [], counts = {};
+    state.clips.forEach(function (c) {
+      var n = String(c.channel || "").trim();
+      if (!n) return;
+      if (!counts[n]) { counts[n] = 0; names.push(n); }
+      counts[n]++;
+    });
+    if (names.length < 2) { box.hidden = true; box.innerHTML = ""; return; }
+    box.hidden = false;
+    box.innerHTML = "";
+    function mk(label, val, cnt) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "chf-chip" + (state.chFilter === val ? " on" : "");
+      b.textContent = label + (cnt ? " · " + cnt : "");
+      b.addEventListener("click", function () {
+        state.chFilter = (state.chFilter === val) ? "" : val;
+        lsSet(LS_CHFILTER, state.chFilter);
+        renderClips._lastSig = null;
+        renderClips();
+        var feed = document.getElementById("clips");
+        if (feed && feed.scrollIntoView) feed.scrollIntoView({ behavior: "smooth", block: "start" });
+      });
+      return b;
+    }
+    names.sort(function (a, b) { return counts[b] - counts[a]; });
+    box.appendChild(mk("Все", ""));
+    names.forEach(function (n) { box.appendChild(mk(n, n, counts[n])); });
   }
 
   function renderClips() {
@@ -500,6 +541,20 @@
 
     el.clips.innerHTML = "";
     list.forEach(function (clip, i) { el.clips.appendChild(cardEl(clip, i)); });
+    // при активном фильтре пусто → кнопка «показать все каналы», а не «клипов нет»
+    if (state.chFilter && !list.length) {
+      var nof = document.createElement("button");
+      nof.type = "button";
+      nof.className = "restore-bar";
+      nof.textContent = "У канала «" + state.chFilter + "» пока нет клипов — показать все";
+      nof.addEventListener("click", function () {
+        state.chFilter = "";
+        lsSet(LS_CHFILTER, "");
+        renderClips._lastSig = null;
+        renderClips();
+      });
+      el.clips.appendChild(nof);
+    }
     // полоска «показать скрытые»: крестик не приговор — вернуть легко
     var hid = hiddenCount();
     if (hid > 0) {
@@ -515,6 +570,7 @@
       });
       el.clips.appendChild(bar);
     }
+    renderChFilter();
     renderEmpty();
   }
 
@@ -551,8 +607,8 @@
     var left = document.createElement("div");
     left.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;";
     var plat = document.createElement("span");
-    plat.className = "tag " + (clip.platform === "twitch" ? "tw" : "yt");
-    plat.innerHTML = '<i class="plat-dot"></i>' + (clip.platform === "twitch" ? "TWITCH" : "YOUTUBE");
+    plat.className = "tag tw";
+    plat.innerHTML = '<i class="plat-dot"></i>TWITCH';
     left.appendChild(plat);
     if (clip.score) {
       var hyp = document.createElement("span");
@@ -713,7 +769,7 @@
     dlRow.className = "dl-row";
     var btn = document.createElement("button");
     btn.className = "dl-btn";
-    btn.innerHTML = '<span class="prog"></span>' + ICON_DL + "<span>Скачать</span>";
+    btn.innerHTML = '<span class="prog"></span>' + ICON_DL + "<span>" + dlLabel(clip) + "</span>";
     btn.addEventListener("click", function () { downloadClip(clip, btn); });
     dlRow.appendChild(btn);
     var ttBtn = document.createElement("button");
@@ -792,6 +848,23 @@
 
   // --- скачивание: файл на устройство + офлайн-копия в приложении ------------------
 
+  // jsDelivr CDN поверх ветки cdn: в разы быстрее raw.githubusercontent
+  // (у того кеш всего 5 минут, скорости в РФ проседают). Лимит jsDelivr —
+  // 20 МБ на файл: большие качаем с raw напрямую. Фолбэк автоматический.
+  function cdnAltUrl(clip) {
+    var u = String(clip && clip.url || "");
+    if (!/^https:\/\/raw\.githubusercontent\.com\//i.test(u)) return "";
+    var n = Number(clip.size) || 0;
+    if (n && n > 20 * 1024 * 1024) return "";
+    return u.replace(/^https:\/\/raw\.githubusercontent\.com\/([^\/]+)\/([^\/]+)\/([^\/]+)\/(.*)$/i,
+                      "https://cdn.jsdelivr.net/gh/$1/$2@$3/$4");
+  }
+
+  function dlLabel(clip) {
+    var n = Number(clip && clip.size) || 0;
+    return n ? "Скачать · " + fmtSize(n) : "Скачать";
+  }
+
   function saveBlob(blob, filename) {
     var obj = URL.createObjectURL(blob);
     var a = document.createElement("a");
@@ -804,44 +877,41 @@
   }
 
   function fetchBlob(url, onProgress) {
-    return fetch(url, { cache: "no-store" }).then(function (res) {
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      if (!res.body || !res.body.getReader) return res.blob();
-      var total = Number(res.headers.get("Content-Length") || 0);
-      var reader = res.body.getReader();
-      var chunks = [], got = 0;
-      function step(r) {
-        if (r.done) return null;
-        chunks.push(r.value);
-        got += r.value.length;
-        if (onProgress) onProgress(got, total);
-        return reader.read().then(step);
-      }
-      return reader.read().then(step).then(function () {
-        return new Blob(chunks, { type: "video/mp4" });
-      });
-    });
+    return fetchFirstBlob([url], onProgress);
   }
 
-  // Качаем клип с CDN (raw.githubusercontent — CORS разрешён) с прогрессом
-  function ghFetchBlob(url, onProgress) {
-    return fetch(url, { cache: "no-store" }).then(function (res) {
-      if (!res.ok) throw new Error("HTTP " + res.status);
-      if (!res.body || !res.body.getReader) return res.blob();
-      var total = Number(res.headers.get("Content-Length") || 0);
-      var reader = res.body.getReader();
-      var chunks = [], got = 0;
-      function step(r) {
-        if (r.done) return null;
-        chunks.push(r.value);
-        got += r.value.length;
-        if (onProgress) onProgress(got, total);
-        return reader.read().then(step);
-      }
-      return reader.read().then(step).then(function () {
-        return new Blob(chunks, { type: "video/mp4" });
+  // Качаем первый ЖИВОЙ источник из списка: jsDelivr CDN (быстро) ->
+  // raw.githubusercontent -> … Прогресс общий, с whichever источник ответит.
+  function fetchFirstBlob(cands, onProgress) {
+    var i = 0;
+    function one(url) {
+      return fetch(url, { cache: "no-store" }).then(function (res) {
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        if (!res.body || !res.body.getReader) return res.blob();
+        var total = Number(res.headers.get("Content-Length") || 0);
+        var reader = res.body.getReader();
+        var chunks = [], got = 0;
+        function step(r) {
+          if (r.done) return null;
+          chunks.push(r.value);
+          got += r.value.length;
+          if (onProgress) onProgress(got, total);
+          return reader.read().then(step);
+        }
+        return reader.read().then(step).then(function () {
+          return new Blob(chunks, { type: "video/mp4" });
+        });
       });
-    });
+    }
+    function next() {
+      return one(cands[i]).catch(function (e) {
+        i++;
+        if (i >= cands.length) throw e;
+        return next();
+      });
+    }
+    if (!cands.length) return Promise.reject(new Error("нет источника"));
+    return next();
   }
 
   // Скачивание в GitHub-режиме: блоб -> системный шаринг (iPhone: «Сохранить
@@ -851,7 +921,11 @@
     var prog = btn && btn.querySelector ? btn.querySelector(".prog") : null;
     if (btn && btn.disabled !== undefined) btn.disabled = true;
     if (label) label.textContent = "Качаю…";
-    ghFetchBlob(clip.url, function (got, total) {
+    var cands = [];
+    var alt = cdnAltUrl(clip);
+    if (alt) cands.push(alt);          // jsDelivr: быстрее всего
+    if (clip.url) cands.push(clip.url); // raw.githubusercontent: живой всегда
+    fetchFirstBlob(cands, function (got, total) {
       if (label) {
         label.textContent = total
           ? "Качаю… " + Math.min(99, Math.round(100 * got / total)) + "%"
@@ -860,7 +934,7 @@
       if (prog && total) prog.style.width = Math.min(100, got / total * 100).toFixed(1) + "%";
     }).then(function (blob) {
       if (btn && btn.disabled !== undefined) btn.disabled = false;
-      if (label) label.textContent = "Скачать";
+      if (label) label.textContent = dlLabel(clip);
       var file = null;
       try {
         file = new File([blob], clip.file || "clip.mp4", { type: "video/mp4" });
@@ -879,7 +953,7 @@
       }
     }).catch(function () {
       if (btn && btn.disabled !== undefined) btn.disabled = false;
-      if (label) label.textContent = "Скачать";
+      if (label) label.textContent = dlLabel(clip);
       // Фолбэк: прямая ссылка — Safari сохранит файл в «Файлы»
       var a = document.createElement("a");
       a.href = clip.url;
@@ -987,11 +1061,13 @@
       return;
     }
     if (item.gh && item.url) {
-      player.urlSrc = item.url;
-      player.rel = item.rel || "";
+      var alt = cdnAltUrl(item);
+      // первичный источник — jsDelivr (быстрее); запасной — raw cdn, живой всегда
+      player.urlSrc = alt || item.url;
+      player.rel = alt ? item.url : (item.rel || "");
       player.relTried = false;
       player.id = item.id;
-      el.playerVideo.src = item.url;
+      el.playerVideo.src = player.urlSrc;
       el.playerNote.textContent = "Играет с CDN — если тормозит, через мгновение закэширую на телефон";
       el.playerDl.hidden = false;
       return;
@@ -1010,7 +1086,7 @@
 
   // Смотреть ДО скачивания: тап по превью открывает плеер с видео из Releases
   function openPlayerForClip(clip) {
-    if (clip.gh && clip.url) {
+    if (clip.gh && (clip.url || clip.rel)) {
       idbGet(clip.id).then(function (rec) {
         openPlayer(clip, rec && rec.blob ? rec : null);
       });
@@ -1133,8 +1209,8 @@
       var chip = document.createElement("span");
       chip.className = "chip";
       var plat = document.createElement("span");
-      plat.className = "plat " + (c.platform === "twitch" ? "tw" : "yt");
-      plat.textContent = c.platform === "twitch" ? "TW" : "YT";
+      plat.className = "plat tw";
+      plat.textContent = "TW";
       var nm = document.createElement("span");
       nm.className = "nm";
       nm.textContent = c.name;
@@ -1177,20 +1253,25 @@
   }
 
   // --- честный статус нейросети: остаток дневной квоты OpenRouter (50/день) ------
-  // clips.json -> meta.ai = { left, daily, used, date }; гейт пайплайна сам
-  // останавливает нарезку, когда дневные запросы кончились.
-  var AI_META_DATE = null;
+  // clips.json -> meta.ai = { left, daily, used, date, reset_ts }:
+  // сколько запросов осталось и сколько ждать сброса (полночь UTC) — тикает сам.
+  var AI_TICK = null;
+  function fmtHMS(ms) {
+    ms = Math.max(0, ms);
+    var s = Math.floor(ms / 1000);
+    var h = Math.floor(s / 3600), m = Math.floor((s % 3600) / 60), ss = s % 60;
+    return (h ? h + ":" : "") + (m < 10 && h ? "0" : "") + m + ":" + (ss < 10 ? "0" : "") + ss;
+  }
   function renderAiQuotaChip() {
     var ai = (state.ghMeta && state.ghMeta.ai) || (state.lastStatus && state.lastStatus.ai) || null;
-    var strip = el.liveStrip;
-    if (!ai) { return; }
-    // запись со вчерашней датой не показываем — счётчик суточный (UTC)
+    var banner = el.aiBanner;
+    if (!ai || !banner) { return; }
     var today = new Date().toISOString().slice(0, 10);
-    if (ai.date && ai.date !== today) { return; }
+    var stale = !!(ai.date && ai.date !== today);   // запись за вчера — ещё честно, но пометим
     var old = document.getElementById("ai-quota-chip");
     if (old) old.remove();
     var chip = document.createElement("span");
-    chip.className = "chip ai-quota" + (Number(ai.left) <= 0 ? " empty" : "");
+    chip.className = "chip ai-quota" + (Number(ai.left) <= 0 ? " empty" : "") + (stale ? " stale" : "");
     chip.id = "ai-quota-chip";
     var ic = document.createElement("span");
     ic.className = "plat ai";
@@ -1198,12 +1279,33 @@
     chip.appendChild(ic);
     var nm = document.createElement("span");
     nm.className = "nm";
-    nm.textContent = Number(ai.left) > 0
-      ? "нейросеть: осталось " + ai.left + " из " + ai.daily + " запросов сегодня"
-      : "квота нейросети исчерпана (" + (ai.daily || 50) + "/день) — нарезка до завтра";
+    var cd = document.createElement("b");
+    cd.className = "cd";
+    function paint() {
+      var left = Number(ai.left) || 0;
+      var base = left > 0
+        ? "нейросеть: осталось " + left + " из " + (ai.daily || 50) + " запросов сегодня"
+        : "нейросеть: квота исчерпана (" + (ai.daily || 50) + "/день) — нарезка до завтра";
+      if (stale) base += " · данные за вчера, обновятся после ближайшего прогона";
+      var ms = ai.reset_ts ? ai.reset_ts * 1000 - Date.now() : -1;
+      cd.textContent = " · сброс через " + (ms >= 0 ? fmtHMS(ms) : "полночь UTC");
+      nm.textContent = base;
+      nm.appendChild(cd);
+    }
+    paint();
+    if (AI_TICK) clearInterval(AI_TICK);
+    AI_TICK = setInterval(function () {
+      if (!document.getElementById("ai-quota-chip")) {
+        clearInterval(AI_TICK); AI_TICK = null;
+        return;
+      }
+      paint();
+    }, 1000);
     chip.appendChild(nm);
-    strip.appendChild(chip);
-    strip.hidden = false;
+    // отдельный баннер над лентой: всегда виден, не зависит от прокрутки каналов
+    banner.innerHTML = "";
+    banner.appendChild(chip);
+    banner.hidden = false;
   }
 
   // --- шторка «Каналы»: добавил ОДИН раз — следим всегда -------------------------
@@ -1260,8 +1362,8 @@
       row.className = "ch-row";
 
       var plat = document.createElement("span");
-      plat.className = "plat " + (c.platform === "twitch" ? "tw" : "yt");
-      plat.textContent = c.platform === "twitch" ? "TW" : "YT";
+      plat.className = "plat tw";
+      plat.textContent = "TW";
       row.appendChild(plat);
 
       var meta = document.createElement("div");
@@ -1335,6 +1437,11 @@
     el.addChStatus.className = "check-result";
     if (!url) {
       el.addChStatus.textContent = "Вставьте ссылку на канал";
+      el.addChStatus.className = "check-result err";
+      return;
+    }
+    if (/youtube\.com|youtu\.be/i.test(url)) {
+      el.addChStatus.textContent = "YouTube больше не поддерживается — добавляйте каналы Twitch (twitch.tv/ник)";
       el.addChStatus.className = "check-result err";
       return;
     }
@@ -1529,8 +1636,7 @@
 
   function ghChanItem(raw) {
     var s = String(raw || "").trim();
-    var yt = /youtube\.com|youtu\.be/i.test(s);
-    return { name: s, display: s, platform: yt ? "youtube" : "twitch",
+    return { name: s, display: s, platform: "twitch",
              live: false, viewers: 0, title: "" };
   }
 
@@ -2257,6 +2363,7 @@
   }
   state.gh = { repo: savedRepo || DEFAULT_GH_REPO,
                token: lsGet(LS_GH_TOKEN, "") };
+  state.chFilter = String(lsGet(LS_CHFILTER, "") || "");
   loadDownloaded();
   updateBadge();
   setOnline(false);

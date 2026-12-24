@@ -20,7 +20,6 @@
   --grad: linear-gradient(135deg, #8b5cf6 0%, #ec4899 55%, #f43f5e 100%);
   --grad-soft: linear-gradient(135deg, rgba(139, 92, 246, 0.16), rgba(236, 72, 153, 0.16));
   --twitch: #a06bff;
-  --youtube: #ff5062;
   --ok: #34d399;
   --err: #fb7185;
   --radius: 22px;
@@ -158,12 +157,73 @@ input { font: inherit; }
   background: rgba(255, 255, 255, 0.08); color: var(--muted);
 }
 .chip .plat.tw { background: rgba(160, 107, 255, 0.16); color: var(--twitch); }
-.chip .plat.yt { background: rgba(255, 80, 98, 0.14); color: var(--youtube); }
 .chip .plat.ai { background: rgba(64, 220, 140, 0.16); color: #40dc8c; }
 .chip .nm { color: var(--text); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.chip.ai-quota .nm { max-width: 300px; white-space: normal; line-height: 1.25; }
+.chip.ai-quota { flex: 0 0 auto; max-width: none; }
+.chip.ai-quota .nm { max-width: none; white-space: normal; line-height: 1.3; }
+.chip.ai-quota .nm .cd { font-variant-numeric: tabular-nums; font-weight: 700; }
+.chip.ai-quota.stale { opacity: 0.85; }
 .chip.ai-quota.empty { border-color: rgba(255, 93, 108, 0.5); }
 .chip.ai-quota.empty .plat.ai { background: rgba(255, 93, 108, 0.16); color: #ff5d6c; }
+
+/* ---------- баннер квоты нейросети: свой ряд над лентой ---------- */
+.ai-banner {
+  display: flex;
+  padding: 12px 16px 0;
+  max-width: 560px;
+  margin: 0 auto;
+}
+.ai-banner .chip.ai-quota {
+  display: inline-flex;
+  width: 100%;
+  align-items: center;
+  gap: 9px;
+  padding: 10px 14px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, rgba(64, 220, 140, 0.10), rgba(139, 92, 246, 0.08));
+  border-color: rgba(64, 220, 140, 0.30);
+}
+.ai-banner .chip.ai-quota.empty {
+  background: linear-gradient(135deg, rgba(255, 93, 108, 0.12), rgba(236, 72, 153, 0.08));
+  border-color: rgba(255, 93, 108, 0.5);
+}
+.ai-banner .chip.ai-quota .nm {
+  overflow: visible;
+  text-overflow: clip;
+  font-weight: 600;
+  font-size: 12.5px;
+  color: var(--text);
+}
+
+/* ---------- фильтр ленты по каналу ---------- */
+.ch-filter {
+  display: flex; gap: 8px;
+  padding: 10px 16px 0;
+  max-width: 560px;
+  margin: 0 auto;
+  overflow-x: auto;
+  scrollbar-width: none;
+  -webkit-overflow-scrolling: touch;
+}
+.ch-filter::-webkit-scrollbar { display: none; }
+.chf-chip {
+  flex: none;
+  display: inline-flex; align-items: center;
+  height: 32px; padding: 0 14px;
+  border-radius: 999px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  font-size: 12.5px; font-weight: 700;
+  color: var(--muted);
+  transition: color 0.15s, border-color 0.15s, background 0.15s, transform 0.15s var(--ease);
+}
+.chf-chip:active { transform: scale(0.94); }
+.chf-chip.on {
+  color: #fff;
+  background: var(--grad-soft);
+  border-color: rgba(139, 92, 246, 0.55);
+  box-shadow: 0 0 14px rgba(139, 92, 246, 0.25);
+}
 .badge-live {
   display: inline-flex; align-items: center; gap: 5px;
   font-size: 10px; font-weight: 800; letter-spacing: 0.08em;
@@ -227,10 +287,11 @@ input { font: inherit; }
   to   { opacity: 1; transform: none; }
 }
 
-/* обложка */
+/* обложка: клипы вертикальные — превью тоже вертикальное, чтобы кадр
+   был честным (раньше 16/9 обрезал стектоп-макет до середины) */
 .thumb-wrap {
   position: relative;
-  aspect-ratio: 16 / 9;
+  aspect-ratio: 3 / 4;
   background: linear-gradient(135deg, #17151f, #101018);
 }
 .thumb-wrap img {
@@ -268,7 +329,6 @@ input { font: inherit; }
 }
 .tag .plat-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; }
 .tag.tw .plat-dot { background: var(--twitch); box-shadow: 0 0 8px var(--twitch); }
-.tag.yt .plat-dot { background: var(--youtube); box-shadow: 0 0 8px var(--youtube); }
 .tag.fresh-tag { background: var(--grad); border-color: transparent; font-weight: 800; letter-spacing: 0.07em; font-size: 10px; animation: blink 1.4s ease-in-out infinite; }
 .tag.hype { color: #ffd166; }
 .tag.hype svg { width: 12px; height: 12px; }
@@ -726,7 +786,6 @@ input { font: inherit; }
   font-size: 11.5px; font-weight: 800; letter-spacing: 0.04em;
 }
 .ch-row .plat.tw { background: rgba(160, 107, 255, 0.16); color: var(--twitch, #a86bff); }
-.ch-row .plat.yt { background: rgba(255, 80, 98, 0.14); color: var(--youtube, #ff5062); }
 .ch-meta { flex: 1; min-width: 0; }
 .ch-meta .nm { font-weight: 700; font-size: 13.5px; color: var(--text, #e8ebf4); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ch-state { font-size: 11.5px; color: var(--faint, #8b93a7); margin-top: 2px; }

@@ -13,10 +13,15 @@
 
 state.json (done + live_tail) коммитится workflow-ом между прогонами.
 """
-import json, os, time
+import json, os, socket, time
 from datetime import datetime, timezone
 
 import requests
+
+# Сетевой предохранитель: молчащий сокет (120 с без ответа) рвётся сам —
+# прогон падает с ошибкой и перезапускается цепочкой/cron'ом, а не висит
+# до ручной отмены. ffmpeg не задет (это подпроцессы, не сокеты).
+socket.setdefaulttimeout(120)
 
 from config import (STREAMERS, LIVE_TAIL_MIN, LIVE_MIN_VIEWERS, LIVE_MAX_PER_RUN)
 from main import process_twitch_channel, process_live_tail

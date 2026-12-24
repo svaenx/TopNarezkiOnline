@@ -13,6 +13,8 @@
 всё равно остаются в артефактах workflow, а попытка повторится в следующий раз.
 """
 import base64
+import calendar
+import datetime as _dt
 import json
 import os
 import re
@@ -275,11 +277,18 @@ def update_ai_meta(path: str = "clips.json") -> None:
         else:
             b = ai_rank._budget_read()
             used = int(b.get("used") or 0) if b.get("date") == today else 0
+        # момент сброса дневного лимита OpenRouter — полночь UTC.
+        # Сайт показывает «сброс через ЧЧ:ММ:СС» по этому времени.
+        now_utc = _dt.datetime.utcnow()
+        reset_dt = (_dt.datetime(now_utc.year, now_utc.month, now_utc.day)
+                    + _dt.timedelta(days=1))
         data.setdefault("meta", {})["ai"] = {
             "left": int(ai_rank.budget_left()),
             "daily": daily,
             "used": used,
             "date": today,
+            "reset_ts": int(calendar.timegm(reset_dt.timetuple())),
+            "reset_iso": reset_dt.strftime("%Y-%m-%dT%H:%M:%SZ"),
         }
         data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         json.dump(data, open(path, "w"), ensure_ascii=False)
