@@ -103,16 +103,20 @@ TRIGGER_WORDS.extend(w for w in BORING_WORDS if w not in TRIGGER_WORDS)
 AI_STRICT = True          # строгое «только лучшее по мнению нейросети»
 AI_MIN_SCORE = 7          # порог оценки 0-10: режем ТОЛЬКО явно яркие моменты
                           # (6 пропускал посредственные клипы — жалобы пользователя)
-AI_MAX_CLIPS = 6          # максимум клипов с одного стрима (качество важнее
-                          # количества: клипы теперь могут быть длинными)
+AI_MAX_CLIPS = 8          # максимум клипов с одного стрима по вердикту
+                          # (клипы короткие 25-35 c — можно больше)
 AI_VISION = True          # нейросеть смотрит кадры (если провайдер умеет)
 AI_FRAME_STEP_SEC = 60    # шаг кадров обзорной раскадровки (сек)
 AI_CANDIDATES = 12        # сколько кандидатов проверять по кадрам
 
 SPIKE_FACTOR = 3.0
 WINDOW_SEC = 10
-CLIP_BEFORE_SEC = 30
-CLIP_AFTER_SEC = 40
+CLIP_BEFORE_SEC = 12
+CLIP_AFTER_SEC = 20
+# ДЛИНА КЛИПА жёстко 25-35 секунд (просьба пользователя 2026-12-24):
+# финальные границы зажимаются в pick_clips (audio_analyzer.py)
+CLIP_MIN_SEC = 25
+CLIP_MAX_SEC = 35
 MIN_CLIP_GAP_SEC = 60
 MAX_CLIPS_PER_STREAM = 10
 

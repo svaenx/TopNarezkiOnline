@@ -3,7 +3,7 @@
 import subprocess, os, json
 import numpy as np
 from config import (PROFANITY, CLIP_BEFORE_SEC, CLIP_AFTER_SEC, MIN_CLIP_GAP_SEC,
-                    MAX_CLIPS_PER_STREAM, WHISPER_CLIP_MODEL)
+                    MAX_CLIPS_PER_STREAM, WHISPER_CLIP_MODEL, CLIP_MIN_SEC, CLIP_MAX_SEC)
 from downloader import download_audio
 
 WORK = "work"
@@ -155,28 +155,38 @@ def pick_clips(moments: list[dict], rms: np.ndarray | None = None) -> list[dict]
     clips = []
     for m in moments:
         # логические границы от нейросети (sin = сек до пика, sout = сек после):
-        # клип открывается с завязки и закрывается на развязке, без обрывов.
-        # Длинные клипы разрешены (до ~30 мин по решению нейросети)
+        # клип открывается с завязки и закрывается на развязке. ДЛИНА КЛИПА
+        # жёстко 25-35 c (просьба пользователя): итог зажимается ниже.
         before = CLIP_BEFORE_SEC
         after = CLIP_AFTER_SEC
         if m.get("ai_sin") is not None:
             try:
-                before = float(min(600.0, max(5.0, float(m["ai_sin"]))))
+                before = float(min(15.0, max(5.0, float(m["ai_sin"]))))
             except Exception:
                 pass
         if m.get("ai_sout") is not None:
             try:
-                after = float(min(1200.0, max(10.0, float(m["ai_sout"]))))
+                after = float(min(20.0, max(10.0, float(m["ai_sout"]))))
             except Exception:
                 pass
         start, end = max(0, m["t"] - before), m["t"] + after
         # «конец момента» из чата (чат затих): продлеваем хвост,
-        # но не более чем в 3 раза дальше стандартного окна
-        tail = min(float(m.get("end") or 0), m["t"] + after * 3)
+        # но не дальше жёсткого лимита длины
+        tail = min(float(m.get("end") or 0), m["t"] + after)
         end = max(end, tail)
         if base and rms is not None and len(rms):
             start = _quiet_start(rms, m["t"], start, base)
             end = _quiet_end(rms, m["t"], end, end, base)
+        # ЖЁСТКАЯ длина 25-35 c: если длиннее — подрезаем (старт двигаем
+        # максимум до пик-15, чтобы завязка осталась); если короче — дотягиваем
+        if end - start > CLIP_MAX_SEC:
+            s2 = end - CLIP_MAX_SEC
+            if s2 >= m["t"] - 15.0:
+                start = s2
+            else:
+                end = start + CLIP_MAX_SEC
+        if end - start < CLIP_MIN_SEC:
+            end = start + CLIP_MIN_SEC
         if any(not (end < c["start"] - MIN_CLIP_GAP_SEC or
                     start > c["end"] + MIN_CLIP_GAP_SEC) for c in clips):
             continue
