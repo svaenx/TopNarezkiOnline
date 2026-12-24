@@ -73,19 +73,30 @@ def _budget_read() -> dict:
 
 
 def _or_usage_daily(key: str) -> int | None:
-    """Реальный расход ключа за сегодня по данным самого OpenRouter (/auth/key).
+    """Реальный расход ДНЕВНЫХ БЕСПЛАТНЫХ запросов ключа по данным OpenRouter
+    (/auth/key -> free_model_daily_requests.used).
 
-    Счётчик в state.json теряется, если прогон убит до коммита состояния
-    (concurrency отменяет запуски в очереди) — API даёт истину."""
+    ВАЖНО: поле usage_daily — это потраченные деньги за день, для бесплатных
+    моделей оно всегда 0 и квоту НЕ показывает. Реальный счётчик free-запросов
+    лежит в free_model_daily_requests { used, limit } (50/день).
+    Счётчик в state.json теряется, если прогон убит до коммита состояния —
+    API даёт истину."""
     try:
         r = requests.get("https://openrouter.ai/api/v1/auth/key",
                          headers={"Authorization": f"Bearer {key}"}, timeout=15)
         if r.status_code < 400:
             d = (r.json() or {}).get("data") or {}
-            return int(d.get("usage_daily") or 0)
+            fm = d.get("free_model_daily_requests") or {}
+            if isinstance(fm, dict) and fm.get("limit"):
+                global _OR_LIMIT_REAL
+                _OR_LIMIT_REAL = int(fm.get("limit") or _OR_FREE_DAILY)
+                return int(fm.get("used") or 0)
     except Exception:
         pass
     return None
+
+
+_OR_LIMIT_REAL = _OR_FREE_DAILY   # реальный лимит free-запросов (обновляется по API)
 
 
 def budget_left() -> int:
@@ -109,7 +120,7 @@ def budget_left() -> int:
     real = _or_usage_daily(ork)
     if real is None:
         return state_left
-    return min(state_left, max(0, _OR_FREE_DAILY - real))
+    return min(state_left, max(0, _OR_LIMIT_REAL - real))
 
 
 def budget_spend(n: int = 1) -> None:

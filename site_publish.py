@@ -223,6 +223,71 @@ def add_entries(data: dict, entries: list) -> dict:
     data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
     return data
 
+
+def _feed_login(c) -> str:
+    try:
+        s = str(c.get("channel") or "").strip().lower()
+        return s
+    except Exception:
+        return ""
+
+
+def filter_feed_by_list(data: dict) -> dict:
+    """СТРОГО по списку пользователя: в ленте сайта остаются только клипы
+    каналов из subscriptions.json "channels" + config.STREAMERS.
+    Клипы авто-каналов (ghostik, dunduk, alohadancetv, zloyn, …) вычищаются —
+    «по моему списку строго должно быть»."""
+    allowed = set()
+    for c in subscriptions_channels():
+        s = str(c).strip().lower()
+        s = re.sub(r"^https?://(www\.)?twitch\.tv/", "", s).strip("/")
+        if s:
+            allowed.add(s)
+    clips = data.get("clips", [])
+    kept = [c for c in clips if _feed_login(c) in allowed]
+    dropped = len(clips) - len(kept)
+    if dropped:
+        print(f"лента: убрано {dropped} клипов каналов вне списка пользователя")
+    data["clips"] = kept
+    return data
+
+
+def update_ai_meta(path: str = "clips.json") -> None:
+    """Записать остаток дневной квоты нейросети в clips.json -> meta.ai.
+    Сайт показывает честное состояние: «осталось N из 50 запросов».
+    Вызывается и при остановке нарезки (гейт квоты), и при публикации."""
+    try:
+        import ai_rank
+        data = {}
+        try:
+            data = json.load(open(path)) or {}
+        except Exception:
+            return
+        if not isinstance(data, dict) or "clips" not in data:
+            return
+        today = time.strftime("%Y-%m-%d", time.gmtime())
+        daily = int(getattr(ai_rank, "_OR_LIMIT_REAL", ai_rank._OR_FREE_DAILY))
+        # честные числа: сначала реальный счётчик OpenRouter, потом свой в state
+        ork = os.environ.get("OPENROUTER_API_KEY", "").strip()
+        real_used = ai_rank._or_usage_daily(ork) if ork else None
+        if real_used is not None:
+            used = int(real_used)
+        else:
+            b = ai_rank._budget_read()
+            used = int(b.get("used") or 0) if b.get("date") == today else 0
+        data.setdefault("meta", {})["ai"] = {
+            "left": int(ai_rank.budget_left()),
+            "daily": daily,
+            "used": used,
+            "date": today,
+        }
+        data["updated"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        json.dump(data, open(path, "w"), ensure_ascii=False)
+        print(f"meta.ai: осталось {data['meta']['ai']['left']} из "
+              f"{data['meta']['ai']['daily']} запросов нейросети")
+    except Exception as e:
+        print(f"update_ai_meta: {e}")
+
 # ---------- каналы в meta ----------
 
 def refresh_channel_meta(data: dict, channels: list) -> dict:
@@ -250,11 +315,12 @@ def refresh_channel_meta(data: dict, channels: list) -> dict:
     return data
 
 def subscriptions_channels() -> list:
-    """Каналы из subscriptions.json (сайт может их менять) + config.STREAMERS."""
+    """СТРОГО список пользователя: subscriptions.json "channels" (сайт может
+    менять) + config.STREAMERS. auto_channels НЕ учитываются."""
     out = []
     try:
         subs = json.load(open("subscriptions.json"))
-        out += [c for c in (subs.get("channels") or []) + (subs.get("auto_channels") or [])]
+        out += [c for c in (subs.get("channels") or [])]
     except Exception:
         pass
     try:
@@ -327,8 +393,10 @@ def publish_clips(paths: list, clips: list, words: list,
                                             title, url, created))
         data = load_clips_json()
         data = add_entries(data, entries)
+        data = filter_feed_by_list(data)
         data = refresh_channel_meta(data, subscriptions_channels())
-        save_clips_json(data)
+        save_clips_json(data)          # сначала основное содержимое ленты
+        update_ai_meta("clips.json")   # потом остаток квоты читает свежий файл
         print(f"clips.json: карточек всего {len(data['clips'])}")
         trim_release_assets(release) if release else None
         ntfy_push(paths[0], entries[0]["caption"] if entries else "Новый клип")

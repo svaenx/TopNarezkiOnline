@@ -159,7 +159,11 @@ input { font: inherit; }
 }
 .chip .plat.tw { background: rgba(160, 107, 255, 0.16); color: var(--twitch); }
 .chip .plat.yt { background: rgba(255, 80, 98, 0.14); color: var(--youtube); }
+.chip .plat.ai { background: rgba(64, 220, 140, 0.16); color: #40dc8c; }
 .chip .nm { color: var(--text); max-width: 110px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chip.ai-quota .nm { max-width: 300px; white-space: normal; line-height: 1.25; }
+.chip.ai-quota.empty { border-color: rgba(255, 93, 108, 0.5); }
+.chip.ai-quota.empty .plat.ai { background: rgba(255, 93, 108, 0.16); color: #ff5d6c; }
 .badge-live {
   display: inline-flex; align-items: center; gap: 5px;
   font-size: 10px; font-weight: 800; letter-spacing: 0.08em;

@@ -1126,7 +1126,7 @@
   function renderStatus(st) {
     var chans = (st && st.channels) || [];
     state.lastStatus = st || {};
-    if (!chans.length) { el.liveStrip.hidden = true; return; }
+    if (!chans.length) { el.liveStrip.hidden = true; renderAiQuotaChip(); return; }
     el.liveStrip.hidden = false;
     el.liveStrip.innerHTML = "";
     chans.forEach(function (c) {
@@ -1171,8 +1171,39 @@
       }
       el.liveStrip.appendChild(chip);
     });
+    renderAiQuotaChip();
     // синхронизируем открытую шторку «Каналы» с актуальными статусами
     if (!el.channels.hidden) renderChannelList(chans, state.lastStatus.tiktok);
+  }
+
+  // --- честный статус нейросети: остаток дневной квоты OpenRouter (50/день) ------
+  // clips.json -> meta.ai = { left, daily, used, date }; гейт пайплайна сам
+  // останавливает нарезку, когда дневные запросы кончились.
+  var AI_META_DATE = null;
+  function renderAiQuotaChip() {
+    var ai = (state.ghMeta && state.ghMeta.ai) || (state.lastStatus && state.lastStatus.ai) || null;
+    var strip = el.liveStrip;
+    if (!ai) { return; }
+    // запись со вчерашней датой не показываем — счётчик суточный (UTC)
+    var today = new Date().toISOString().slice(0, 10);
+    if (ai.date && ai.date !== today) { return; }
+    var old = document.getElementById("ai-quota-chip");
+    if (old) old.remove();
+    var chip = document.createElement("span");
+    chip.className = "chip ai-quota" + (Number(ai.left) <= 0 ? " empty" : "");
+    chip.id = "ai-quota-chip";
+    var ic = document.createElement("span");
+    ic.className = "plat ai";
+    ic.textContent = "AI";
+    chip.appendChild(ic);
+    var nm = document.createElement("span");
+    nm.className = "nm";
+    nm.textContent = Number(ai.left) > 0
+      ? "нейросеть: осталось " + ai.left + " из " + ai.daily + " запросов сегодня"
+      : "квота нейросети исчерпана (" + (ai.daily || 50) + "/день) — нарезка до завтра";
+    chip.appendChild(nm);
+    strip.appendChild(chip);
+    strip.hidden = false;
   }
 
   // --- шторка «Каналы»: добавил ОДИН раз — следим всегда -------------------------

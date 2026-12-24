@@ -30,6 +30,39 @@ TIME_BUDGET_MIN = float(os.environ.get("CLIP_TIME_BUDGET_MIN", "25"))  # мин�
 Q_LIVE_BATCH = ""  # строится в live_status()
 
 
+def ai_quota_gate() -> bool:
+    """Железный гейт дневной квоты нейросети: OpenRouter free = 50 запросов/день.
+
+    Пользователь: «когда заканчиваются дневные запросы OpenRouter —
+    перестаёт резать». Проверяем ПЕРЕД КАЖДЫМ VOD/хвостом: остаток 0 →
+    нарезка останавливается до завтра (UTC), уже готовые клипы продолжают
+    показываться на сайте. Запасной Pollinations при исчерпанной квоте
+    не используется — без нейро-вердикта мусор не нарезаем."""
+    try:
+        import ai_rank
+        left = ai_rank.budget_left()
+        if left <= 0:
+            print("НЕЙРО-КВОТА ИСЧЕРПАНА (50 запросов/день OpenRouter) — "
+                  "нарезка остановлена до завтра (UTC). Сайт продолжает "
+                  "показывать уже готовые клипы.")
+            _publish_ai_meta()
+            return False
+        print(f"Нейро-квота: осталось {left} запросов на сегодня")
+        return True
+    except Exception as e:
+        print(f"ai_quota_gate: {e} — режу без гейта")
+        return True
+
+
+def _publish_ai_meta() -> None:
+    """Обновить meta.ai в clips.json (остаток квоты) — workflow закоммитит."""
+    try:
+        import ai_rank, site_publish
+        site_publish.update_ai_meta("clips.json")
+    except Exception:
+        pass
+
+
 def load_state():
     if os.path.exists(STATE_FILE):
         try:
@@ -54,11 +87,13 @@ def save_state(st):
 
 
 def all_channels() -> list:
-    """config.STREAMERS + Twitch-каналы из subscriptions.json (сайт может менять)."""
+    """СТРОГО список пользователя: config.STREAMERS + subscriptions.json
+    "channels". auto_channels НЕ смотрятся — нарезаем только то, что в
+    списке на сайте (кнопка «Каналы»), никаких «кого попало»."""
     out = list(STREAMERS)
     try:
         subs = json.load(open("subscriptions.json"))
-        for c in (subs.get("channels") or []) + (subs.get("auto_channels") or []):
+        for c in (subs.get("channels") or []):
             if "twitch.tv" in str(c):
                 out.append(str(c).strip())
     except Exception:
@@ -151,6 +186,8 @@ def process_live_channels(live: dict, logins: list, st: dict, started: float) ->
         if fresh < 150:
             print(f"{login}: нового хвоста мало ({fresh:.0f} c) — в следующем прогоне")
             continue
+        if not ai_quota_gate():
+            return done_n
         try:
             n = process_live_tail(login, info.get("title") or "", start_at, edge)
             prev["end"] = edge
@@ -177,6 +214,8 @@ def backfill_vods(channels: list, st: dict, started: float) -> int:
         if login in live or (degraded and live_url(ch)):
             print(f"{login}: сейчас в эфире — хвост заберёт быстрый цикл")
             continue
+        if not ai_quota_gate():
+            return 0
         try:
             vod = process_twitch_channel(ch, skip_vods=tuple(done))
             if vod:
