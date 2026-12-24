@@ -242,4 +242,12 @@ if __name__ == "__main__":
     if n == 0:
         backfill_vods(channels, st, started)
     save_state(st)
+    # шапка сайта — только каналы из списка; остаток нейро-квоты — честный
+    try:
+        import site_publish
+        if os.path.exists("clips.json"):
+            site_publish.sync_channel_list("clips.json")
+            site_publish.update_ai_meta("clips.json")
+    except Exception as _e:
+        print(f"meta sync: {_e}")
     print(f"Слежка завершена: эфиров обработано за прогон: {n}")

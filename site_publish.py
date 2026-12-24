@@ -288,6 +288,41 @@ def update_ai_meta(path: str = "clips.json") -> None:
     except Exception as e:
         print(f"update_ai_meta: {e}")
 
+
+def sync_channel_list(path: str = "clips.json") -> None:
+    """Синхронизировать meta.channels со СТРОГИМ списком пользователя (без сети).
+
+    Каналы вне списка исчезают из шапки сайта, у своих сохраняется последний
+    live-статус до следующей публикации (refresh_channel_meta обновит).
+    Вызывается в конце каждого прогона watcher'а."""
+    try:
+        data = json.load(open(path)) or {}
+        if "clips" not in data:
+            return
+        names = []
+        for c in subscriptions_channels():
+            s = str(c).strip().lower()
+            s = re.sub(r"^https?://(www\.)?twitch\.tv/", "", s).strip("/")
+            if s and s not in names:
+                names.append(s)
+        cur = {c.get("name"): c for c in data.get("meta", {}).get("channels", [])}
+        meta_ch = []
+        for n in names:
+            old = cur.get(n)
+            if isinstance(old, dict):
+                meta_ch.append(old)          # сохраняем live/viewers/title
+            else:
+                meta_ch.append({"name": n, "display": f"twitch.tv/{n}",
+                                "platform": "twitch", "live": False,
+                                "viewers": 0, "title": ""})
+        dropped = len(data.get("meta", {}).get("channels", [])) - len(meta_ch)
+        if dropped > 0:
+            print(f"meta.channels: убрано {dropped} каналов вне списка")
+        data.setdefault("meta", {})["channels"] = meta_ch
+        json.dump(data, open(path, "w"), ensure_ascii=False)
+    except Exception as e:
+        print(f"sync_channel_list: {e}")
+
 # ---------- каналы в meta ----------
 
 def refresh_channel_meta(data: dict, channels: list) -> dict:
