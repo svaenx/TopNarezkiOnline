@@ -26,6 +26,7 @@
     clips: [],             // последний ответ /api/clips (или clips.json в GitHub-режиме)
     downloaded: {},        // { id: {file, size, ts} } для текущего сервера
     chFilter: "",          // фильтр ленты: показывать только канал X
+    reviewOnly: false,     // режим редакции: только клипы без оценки
     knownIds: {},          // уже показанные карточки (для анимации «новый»)
     lastStatus: {},        // последний ответ /api/status (каналы + TikTok)
     online: false,
@@ -70,6 +71,8 @@
     btnChannels: $("btn-channels"), channels: $("channels"),
     channelsBackdrop: $("channels-backdrop"), channelsClose: $("channels-close"),
     chFilter: $("ch-filter"),
+    qcTotal: $("qc-total"), qcLiked: $("qc-liked"), qcHidden: $("qc-hidden"),
+    qcReview: $("qc-review"), qcNext: $("qc-next"), qcNote: $("qc-note"),
     inpChannel: $("inp-channel"), btnAddChannel: $("btn-add-channel"),
     addChStatus: $("add-channel-status"), channelList: $("channel-list"),
     btnSync: $("btn-sync"), syncCode: $("sync-code"),
@@ -242,7 +245,7 @@
 
   // --- качество клипов: настройки + фидбек (до синхронизации с GitHub) ------------
 
-  var DEFAULT_QUALITY = { speech_language: "auto", selection: "normal",
+  var DEFAULT_QUALITY = { speech_language: "auto", selection: "strict",
                           skip_no_speech: true };
 
   function loadQuality() {
@@ -484,10 +487,15 @@
 
   // --- отрисовка клипов ---------------------------------------------------------------
 
+  function weakLegacy(c) {
+    return !(c.ai && c.ai.reviewed) && Number(c.score || 0) > 0 && Number(c.score || 0) < 10;
+  }
+
   function visibleClips() {
     return state.clips.filter(function (c) {
-      if (isDownloaded(c.id) || isHidden(c.id)) return false;
+      if (weakLegacy(c) || isDownloaded(c.id) || isHidden(c.id)) return false;
       if (state.chFilter && String(c.channel || "") !== state.chFilter) return false;
+      if (state.reviewOnly && loadFb()[c.id]) return false;
       return true;
     });
   }
@@ -499,6 +507,7 @@
     if (!box) return;
     var names = [], counts = {};
     state.clips.forEach(function (c) {
+      if (weakLegacy(c)) return;
       var n = String(c.channel || "").trim();
       if (!n) return;
       if (!counts[n]) { counts[n] = 0; names.push(n); }
@@ -527,7 +536,47 @@
     names.forEach(function (n) { box.appendChild(mk(n, n, counts[n])); });
   }
 
+  function renderControlRoom() {
+    if (!el.qcTotal) return;
+    var fb = loadFb(), unrated = 0, liked = 0;
+    state.clips.forEach(function (c) {
+      if (weakLegacy(c) || isDownloaded(c.id) || isHidden(c.id)) return;
+      if (state.chFilter && String(c.channel || "") !== state.chFilter) return;
+      if (!fb[c.id]) unrated++;
+      if (fb[c.id] && fb[c.id].v > 0) liked++;
+    });
+    el.qcTotal.textContent = unrated;
+    el.qcLiked.textContent = liked;
+    el.qcHidden.textContent = hiddenCount();
+    el.qcReview.textContent = (state.reviewOnly ? "Показать все" : "Без оценки") + " · " + unrated;
+    el.qcReview.classList.toggle("on", state.reviewOnly);
+    el.qcNext.disabled = !unrated;
+    el.qcNote.textContent = state.reviewOnly
+      ? "Режим редакции: оценка убирает клип из очереди."
+      : "Смотрите, оценивайте — потом скачивайте или открывайте TikTok.";
+  }
+
+  function nextUnrated() {
+    var fb = loadFb(), target = null;
+    Array.prototype.forEach.call(el.clips.querySelectorAll(".card[data-id]"), function (card) {
+      if (!target && !fb[card.dataset.id]) target = card;
+    });
+    if (!target) { toast("Все клипы в ленте оценены", "ok"); return; }
+    target.scrollIntoView({ behavior: "smooth", block: "center" });
+    target.classList.add("review-focus");
+    setTimeout(function () { target.classList.remove("review-focus"); }, 1400);
+  }
+
+  el.qcReview.addEventListener("click", function () {
+    state.reviewOnly = !state.reviewOnly;
+    renderClips._lastSig = null;
+    renderClips();
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  });
+  el.qcNext.addEventListener("click", nextUnrated);
+
   function renderClips() {
+    renderControlRoom();
     var list = visibleClips();
 
     // Перерисовываем только если список изменился: кнопки не «улетают»
@@ -613,7 +662,10 @@
     if (clip.score) {
       var hyp = document.createElement("span");
       hyp.className = "tag hype";
-      hyp.innerHTML = ICON_FLAME + " хайп " + Math.round(clip.score);
+      hyp.innerHTML = ICON_FLAME + (clip.ai && clip.ai.reviewed
+        ? " AI " + Number(clip.ai.score || 0).toFixed(1) + "/10"
+        : " хайп " + Math.round(clip.score));
+      if (clip.ai && clip.ai.reason) hyp.title = clip.ai.reason;
       left.appendChild(hyp);
     }
     // Бейдж субтитров: видно ДО скачивания, что речь распознана
@@ -702,6 +754,13 @@
       tl.className = "clip-title-line";
       tl.textContent = clip.title;
       body.appendChild(tl);
+    }
+
+    if (clip.ai && clip.ai.reviewed && clip.ai.reason) {
+      var aiReason = document.createElement("div");
+      aiReason.className = "ai-reason";
+      aiReason.textContent = "Почему выбран: " + clip.ai.reason;
+      body.appendChild(aiReason);
     }
 
     if (clip.caption) {
@@ -801,15 +860,38 @@
     bDis.textContent = "Скучно";
     function vote(v, btnSelf, other) {
       var all = loadFb();
-      if (all[clip.id] && all[clip.id].v === v) return;   // уже так оценено
+      if (all[clip.id] && all[clip.id].v === v) {
+        if (ghConfigured()) syncFeedback(String(clip.id)).then(function () {
+          toast("Оценка подтверждена в GitHub", "ok");
+        }).catch(function (e) { toast("Повторим синхронизацию: " + e.message, "err"); });
+        return;
+      }
       all[clip.id] = { v: v, file: clip.file || "",
                        src: clip.src || "", start: clip.start || 0,
-                       channel: clip.channel || clip.display || "", ts: Date.now() };
+                       channel: clip.channel || clip.display || "",
+                       title: clip.title || "", caption: clip.caption || "",
+                       reason: (clip.ai && clip.ai.reason) || "", ts: Date.now(),
+                       pendingSync: ghConfigured() };
       saveFb(all);
+      if (ghConfigured()) {
+        syncFeedback(String(clip.id)).then(function () {
+          toast("Оценка сохранена в GitHub — AI учтёт её", "ok");
+        }).catch(function (e) {
+          toast("Оценка на устройстве; повторим синхронизацию: " + e.message, "err");
+        });
+      }
+      if (state.reviewOnly) {
+        renderClips._lastSig = null;
+        renderClips();
+      } else {
+        renderControlRoom();
+      }
       btnSelf.classList.add("on");
       other.classList.remove("on");
-      toast(v > 0 ? "Отметил — таких моментов будет больше"
-                  : "Понял — бот станет строже к таким моментам", "ok");
+      if (!ghConfigured()) {
+        toast(v > 0 ? "Интересно отмечено на устройстве — синхронизируйте в «Каналах»"
+                    : "Скучно отмечено на устройстве — синхронизируйте в «Каналах»", "ok");
+      }
     }
     bLike.addEventListener("click", function (ev) {
       ev.stopPropagation();
@@ -1634,6 +1716,74 @@
     });
   }
 
+  function syncFeedback(id, quiet) {
+    var current = loadFb()[id];
+    if (!current || !ghConfigured()) return Promise.resolve(false);
+    var sentTs = Number(current.ts) || 0;
+    current.pendingSync = true;
+    var all = loadFb(); all[id].pendingSync = true; saveFb(all);
+    return ghSaveFeedback(id, current).then(function () {
+      var confirmed = loadFb();
+      // Старый ответ не подтверждает более новую оценку того же клипа.
+      if (confirmed[id] && Number(confirmed[id].ts) === sentTs) {
+        confirmed[id].pendingSync = false;
+        saveFb(confirmed);
+      }
+      return true;
+    }).catch(function (e) {
+      var pending = loadFb();
+      if (pending[id] && Number(pending[id].ts) === sentTs) {
+        pending[id].pendingSync = true; saveFb(pending);
+      }
+      throw e;
+    });
+  }
+
+  function flushPendingFeedback() {
+    if (!ghConfigured()) return;
+    var all = loadFb();
+    Object.keys(all).forEach(function (id) {
+      if (!all[id].pendingSync) return;
+      syncFeedback(id, true).catch(function () { /* останется pendingSync */ });
+    });
+  }
+
+  window.addEventListener("online", flushPendingFeedback);
+
+  var ghFeedbackQueue = Promise.resolve();
+
+  function ghSaveFeedbackOnce(id, item, attempt) {
+    var path = "/repos/" + state.gh.repo + "/contents/feedback.json";
+    return ghApi(path).catch(function (e) {
+      if (/404/.test(String(e && e.message))) return { sha: "", content: "" };
+      throw e;
+    }).then(function (j) {
+      var data = { version: 1, items: [] };
+      try { if (j.content) data = JSON.parse(b64decodeUtf8(j.content)); } catch (_) {}
+      var items = Array.isArray(data.items) ? data.items : [];
+      items = items.filter(function (x) { return String(x.id) !== id; });
+      items.push(Object.assign({ id: id }, item));
+      data = { version: 1, items: items.slice(-300) };
+      var body = { message: "feedback: " + (item.v > 0 ? "интересно " : "скучно ") + id,
+                   content: btoa(unescape(encodeURIComponent(JSON.stringify(data, null, 2)))) };
+      if (j.sha) body.sha = j.sha;
+      return ghApi(path, { method: "PUT", headers: { "Content-Type": "application/json" },
+                           body: JSON.stringify(body) }).catch(function (e) {
+        if (attempt < 1 && /409|422/.test(String(e && e.message))) {
+          return ghSaveFeedbackOnce(id, item, attempt + 1); // свежие sha + слияние
+        }
+        throw e;
+      });
+    });
+  }
+
+  function ghSaveFeedback(id, item) {
+    ghFeedbackQueue = ghFeedbackQueue.catch(function () {}).then(function () {
+      return ghSaveFeedbackOnce(id, item, 0);
+    });
+    return ghFeedbackQueue;
+  }
+
   function ghChanItem(raw) {
     var s = String(raw || "").trim();
     return { name: s, display: s, platform: "twitch",
@@ -2364,6 +2514,7 @@
   state.gh = { repo: savedRepo || DEFAULT_GH_REPO,
                token: lsGet(LS_GH_TOKEN, "") };
   state.chFilter = String(lsGet(LS_CHFILTER, "") || "");
+  flushPendingFeedback();
   loadDownloaded();
   updateBadge();
   setOnline(false);
