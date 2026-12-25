@@ -238,5 +238,8 @@ def find_chat_spikes(events: list[dict], window: int = 10,
             trig = sum(1 for m in msgs
                        if any(w in m["text"] for w in TRIGGER_WORDS))
             caps = sum(1 for m in msgs if _is_caps(m["text"]))
-            spikes.append({"t": t0, "weight": n + trig * 3 + caps * 2})
+            boring = sum(1 for m in msgs
+                         if any(w in m["text"].lower() for w in BORING_WORDS))
+            spikes.append({"t": t0,
+                           "weight": max(0.0, n + trig * 3 + caps * 2 - boring * 8)})
     return spikes
