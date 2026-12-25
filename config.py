@@ -93,7 +93,7 @@ for _ws in MOMENT_CATEGORIES.values():
     for _w in _ws:
         if _w not in TRIGGER_WORDS:
             TRIGGER_WORDS.append(_w)
-TRIGGER_WORDS.extend(w for w in BORING_WORDS if w not in TRIGGER_WORDS)
+# BORING_WORDS сюда НЕ добавляем: в fallback они не должны повышать хайп.
 
 # --- Нейро-редактор: смотрит ВЕСЬ стрим и решает, что резать ---
 # Карта стрима по минутам (чат + громкость + горячие слова) уходит нейросети
@@ -108,6 +108,12 @@ AI_MAX_CLIPS = 8          # максимум клипов с одного стр
 AI_VISION = True          # нейросеть смотрит кадры (если провайдер умеет)
 AI_FRAME_STEP_SEC = 60    # шаг кадров обзорной раскадровки (сек)
 AI_CANDIDATES = 12        # сколько кандидатов проверять по кадрам
+AI_RERANK = True          # финалисты сравниваются друг с другом отдельным запросом
+AI_REQUIRE_TRANSCRIPT = True  # без речи кандидат не получает текстовый keep=true
+AI_TRANSCRIBE_CANDIDATES = 24 # окон речи для первичного AI-отбора
+AI_TRANSCRIBE_BEFORE = 32 # контекст до пика, сек
+AI_TRANSCRIBE_AFTER = 38  # контекст после пика, сек
+GEMINI_MODEL = "gemini-3.6-flash"  # 2.0-flash отключён 01.06.2026
 
 SPIKE_FACTOR = 3.0
 WINDOW_SEC = 10
@@ -128,7 +134,7 @@ WHISPER_CLIP_MODEL = "small"
 # --- Быстрый цикл (клип каждые 10-15 минут): хвосты прямых эфиров ---
 # Пока стример в эфире, каждый прогон докачивает ХВОСТ эфира (последние
 # LIVE_TAIL_MIN минут) и нарезает из него клипы — между прогонами ~15 мин.
-LIVE_TAIL_MIN = 12          # сколько минут эфира докачивать за прогон
+LIVE_TAIL_MIN = 16          # 15-минутный цикл + ~1 минута перекрытия без пропусков
 LIVE_MIN_VIEWERS = 500      # резать хвосты только если онлайн хотя бы такой
 LIVE_EDGE_DELAY_SEC = 45    # отступ от live-edge (недокачанные сегменты Twitch)
 LIVE_MAX_PER_RUN = 1        # сколько эфиров обрабатывать за один прогон
