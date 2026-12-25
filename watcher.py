@@ -55,8 +55,8 @@ def ai_quota_gate() -> bool:
         print(f"Нейро-квота: осталось {left} запросов на сегодня")
         return True
     except Exception as e:
-        print(f"ai_quota_gate: {e} — режу без гейта")
-        return True
+        print(f"ai_quota_gate: {e} — нарезка остановлена до восстановления проверки")
+        return False
 
 
 def _publish_ai_meta() -> None:
@@ -183,19 +183,30 @@ def process_live_channels(live: dict, logins: list, st: dict, started: float) ->
         if ts and prev.get("stream") != info.get("started_at"):
             prev = {"stream": info.get("started_at"), "end": 0.0}
             tails[login] = prev
-        elapsed = (time.time() - ts) if ts else \
-            (float(prev.get("end") or 0) + LIVE_TAIL_MIN * 60)
-        edge = elapsed - 45.0                       # отступ от live-edge
-        start_at = max(float(prev.get("end") or 0.0), edge - LIVE_TAIL_MIN * 60.0)
-        fresh = edge - start_at
-        if fresh < 150:
-            print(f"{login}: нового хвоста мало ({fresh:.0f} c) — в следующем прогоне")
+        now_wall = time.time()
+        last_wall = float(prev.get("wall") or 0)
+        if last_wall and now_wall - last_wall < 150:
+            print(f"{login}: с прошлой записи мало времени — в следующем прогоне")
             continue
+        elapsed = (now_wall - ts) if ts else \
+            (float(prev.get("end") or 0) + LIVE_TAIL_MIN * 60)
+        edge = elapsed - 45.0
+        # end — фактический конец прошлой записи. Новая запись начинается от
+        # текущего live-edge, а start_at лишь отсекает перекрытие внутри файла.
+        start_at = max(0.0, float(prev.get("end") or 0.0))
+        if not start_at:
+            start_at = max(0.0, edge - LIVE_TAIL_MIN * 60.0)
+            if edge < 150:
+                print(f"{login}: эфир только начался — ждём")
+                continue
         if not ai_quota_gate():
             return done_n
         try:
-            n = process_live_tail(login, info.get("title") or "", start_at, edge)
-            prev["end"] = edge
+            n, actual = process_live_tail(
+                login, info.get("title") or "", start_at, edge,
+                stream_started_ts=ts, return_state=True)
+            prev["end"] = max(float(prev.get("end") or 0), float(actual.get("end") or 0))
+            prev["wall"] = float(actual.get("wall") or time.time())
             st["live_rr"] = login
             done_n += 1
             save_state(st)
