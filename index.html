@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<meta name="theme-color" content="#05060a">
+<meta name="theme-color" content="#0A0B0D">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
@@ -12,6 +12,9 @@
 <link rel="manifest" href="manifest.webmanifest">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
 <link rel="icon" type="image/png" href="icon-192.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:opsz,wght@12..96,400;12..96,500;12..96,600;12..96,700;12..96,800&family=Space+Mono:wght@400;700&display=swap" rel="stylesheet">
 <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -39,6 +42,25 @@
 <section id="live-strip" class="live-strip" hidden></section>
 
 <div id="ai-banner" class="ai-banner" hidden></div>
+<section id="control-room" class="control-room" aria-label="Контроль качества">
+  <div class="qc-head">
+    <div>
+      <h1>Клипы на проверку</h1>
+      <p id="qc-note">Смотрите, оценивайте — потом публикуйте.</p>
+    </div>
+    <span class="qc-live"><i></i>AI + РЕЧЬ</span>
+  </div>
+  <div class="qc-metrics">
+    <div><strong id="qc-total">0</strong><span>без оценки</span></div>
+    <div><strong id="qc-liked">0</strong><span>интересных</span></div>
+    <div><strong id="qc-hidden">0</strong><span>скрыто</span></div>
+  </div>
+  <div class="qc-actions">
+    <button id="qc-review" class="qc-btn" type="button">Без оценки</button>
+    <button id="qc-next" class="qc-btn primary" type="button">Смотреть следующий</button>
+  </div>
+</section>
+
 <div id="ch-filter" class="ch-filter" hidden></div>
 
 <p id="fresh-line" class="fresh-line" hidden></p>
@@ -55,8 +77,8 @@
     <svg viewBox="0 0 24 24" width="42" height="42" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4.5" width="19" height="15" rx="3.5"/><path d="M10 9.2l5 2.8-5 2.8z" fill="currentColor" stroke="none"/><path d="M2.5 9h2M2.5 15h2M19.5 9h2M19.5 15h2"/></svg>
   </div>
   <h2 id="empty-title">Клипы появятся здесь</h2>
-  <p id="empty-text">Как только чат стримера «взорвётся», готовый вертикальный клип
-     (35–60 с по силе момента, субтитры, RubUP в середине) появится здесь автоматически.</p>
+  <p id="empty-text">Когда AI найдёт законченный и понятный момент, вертикальный клип
+     (25–35 с, речь и смысл проверены, субтитры, RubUP) появится здесь.</p>
 
   <div id="connect-card" class="connect-card">
     <div class="connect-head">
