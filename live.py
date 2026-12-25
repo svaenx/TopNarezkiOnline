@@ -76,17 +76,19 @@ def _as_url(target: str) -> str:
     return f"https://twitch.tv/{t}"
 
 
-def record_edge(channel_url: str, want_sec: float) -> str | None:
+def record_edge(channel_url: str, want_sec: float, return_meta: bool = False):
     """Записывает want_sec секунд от ЖИВОГО КРАЯ эфира (HLS-история Twitch
     теперь ~6 c — писать можно только «вперёд»). Возвращает путь mp4 или None."""
     master = stream_url(_as_url(channel_url))
     if not master:
         print("live: поток не получен")
-        return None
+        return (None, 0.0) if return_meta else None
     want = max(60.0, min(float(want_sec), 16 * 60.0))
     os.makedirs(WORK, exist_ok=True)
     path = os.path.join(WORK, "live_tail.mp4")
     print(f"live: записываю {want / 60:.1f} мин с live-edge...")
+    import time as _time
+    record_started_wall = _time.time()
     try:
         subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error",
                         "-i", master, "-t", str(int(want) + 10),
@@ -95,9 +97,9 @@ def record_edge(channel_url: str, want_sec: float) -> str | None:
     except subprocess.TimeoutExpired:
         print("live: запись по таймауту (берём что есть)")
     if os.path.exists(path) and os.path.getsize(path) > 1_000_000:
-        return path
+        return (path, record_started_wall) if return_meta else path
     print("live: запись не удалась")
-    return None
+    return (None, record_started_wall) if return_meta else None
 
 
 def record_tail(channel_url: str, want_sec: float) -> str | None:
@@ -175,7 +177,7 @@ def record_live(channel_url: str, minutes: int = LIVE_WINDOW_MIN) -> str | None:
 
 
 def process_live(channel_url: str) -> list[str]:
-    from cutter import cut_file_clips
+    from cutter import cut_file_clips, align_clips_to_paths
     print("Стример в эфире, записываю хвост...")
     path = record_live(channel_url)
     if not path:
@@ -191,6 +193,7 @@ def process_live(channel_url: str) -> list[str]:
     clips = pick_clips(score_moments(spikes, hits))
     print(f"Live: моментов найдено: {len(clips)}")
     paths = cut_file_clips(path, clips)
+    clips = align_clips_to_paths(paths, clips)
     try:
         from main import add_subtitles, send_clips
         try:
