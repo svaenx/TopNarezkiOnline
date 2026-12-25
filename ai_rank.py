@@ -46,13 +46,15 @@ import time
 import requests
 
 from config import (MOMENT_CATEGORIES, CATEGORY_WEIGHTS, BORING_WORDS,
-                    TRIGGER_WORDS, AI_MIN_SCORE)
+                    TRIGGER_WORDS, AI_MIN_SCORE, AI_REQUIRE_TRANSCRIPT,
+                    GEMINI_MODEL)
 
 CATS = list(MOMENT_CATEGORIES.keys()) + ["скучно"]
 _TIMEOUT = 150          # reasoning-модели думают дольше обычных
 GEMINI_URL = ("https://generativelanguage.googleapis.com/v1beta/models/"
-              "gemini-2.0-flash:generateContent")
+              + os.environ.get("GEMINI_MODEL", GEMINI_MODEL) + ":generateContent")
 LAST_ENGINE = None  # имя провайдера, если нейросеть реально ответила
+LAST_RERANK_ENGINE = None
 
 # --- дневной бюджет бесплатных запросов OpenRouter (50/день на весь ключ) ---
 # считаем в state.json -> переживает между прогонами; лимит чуть меньше 50,
@@ -187,7 +189,7 @@ def _providers() -> list:
             out = [poll, or_text, or_vis]
     if gem:
         out.append({"name": "gemini", "kind": "gemini", "url": GEMINI_URL,
-                    "model": "gemini-2.0-flash", "key": gem, "vision": True})
+                    "model": os.environ.get("GEMINI_MODEL", GEMINI_MODEL), "key": gem, "vision": True})
     return out
 
 
@@ -220,9 +222,12 @@ def _heuristic(windows: list) -> list:
         if boring > best or not best:
             cat = "скучно" if boring else ""
         score10 = min(10, round((w.get("score") or 0) / 8 + best * 0.6))
+        has_speech = bool(str(w.get("transcript") or "").strip())
+        keep = cat != "скучно" and (has_speech or not AI_REQUIRE_TRANSCRIPT)
         out.append({"t": float(w.get("t") or 0), "cat": cat or "чат",
-                    "title": "", "tags": [], "keep": cat != "скучно",
-                    "score10": score10})
+                    "title": "", "tags": [], "keep": keep,
+                    "score10": score10, "reviewed": False,
+                    "transcript": str(w.get("transcript") or "")})
     return out
 
 # ---------- парсинг ответов ----------
@@ -307,32 +312,46 @@ def _norm_extras(extras: list, wins: list) -> list:
 
 # ---------- промпты ----------
 
-PROMPT = """Ты главный редактор нарезок стримов. Стрим «{title}» канала {channel}.
+PROMPT = """Ты главный редактор виральных нарезок русскоязычных стримов. Стрим «{title}» канала {channel}.
+
 Ниже два блока:
-1) КАРТА СТРИМА по минутам: t=сек начала минуты, chat=сообщений за минуту,
-   hot=горячие слова категорий с суммарным весом, boring=скучные слова,
-   loud=громкость относительно средней (2.0+ = кричат от эмоций), clip=1 если
-   зрители нарезали здесь клип.
-2) КАНДИДАТЫ — всплески чата/аудио с примерными сообщениями (score — вес всплеска).
+1) КАРТА СТРИМА: t=секунды, chat=активность, hot=реакции, boring=рутина,
+loud=относительная громкость, clip=зрительский клип.
+2) КАНДИДАТЫ: t=пик, score=технический вес, chat=реакции зрителей,
+speech=РАСПОЗНАННАЯ РЕЧЬ С ТАЙМКОДАМИ и контекстом до/после пика.
 
-Задача: найти ТОЛЬКО самые яркие моменты ({cats}). Момент скучный
-(вкачка, фарм, тишина, рутина, афк) -> keep=false. score 0-10 — насколько
-момент смешной/яркий/хайповый. ВАЖНО: верни вердикт по КАЖДОМУ кандидату
-из списка, не пропуская ни одного (i идут подряд от 0). Для КАЖДОГО
-кандидата i верни cat (одна из
-{cats}), keep, score, title (цепляющее русское название до 45 символов, без
-кавычек), tags (2-4 хэштега на русском без решётки), sin (сколько СЕКУНД ДО
-пика начинается клип: 5-15 — короткая завязка, чтобы зритель успел понять,
-что происходит) и sout (сколько секунд ПОСЛЕ события длится развязка: 10-20 —
-клип заканчивается, когда эмоции улеглись, а не обрывается на полуслове).
-ДЛИНА КЛИПА ВСЕГДА 25-35 СЕКУНД: sin + sout должно быть около 30.
-Если на карте минута с большим chat/loud или clip=1, рядом с которой (±90 c)
-нет кандидата, добавь её в extra (не более 3): {{"t": сек, "cat": "...",
-"score": 0-10, "sin": 10, "sout": 20, "title": "...", "tags": ["..."]}}.
-Отвечай ТОЛЬКО JSON без пояснений:
-{{"verdicts":[{{"i":0,"cat":"...","keep":true,"score":7,"sin":10,"sout":20,"title":"...","tags":["..."]}}],
-"extra":[{{"t":5400,"cat":"смех","score":8,"sin":10,"sout":20,"title":"...","tags":["..."]}}]}}
+Оценивай СОДЕРЖАНИЕ, а не громкость и не один только чат. Для каждого кандидата:
+- keep=false: рутина, фарм, приветствия, АФК, непонятный обрывок, нет события,
+  шутка/история не имеет смысла без стрима, нет кульминации или развязки;
+- keep=true только если момент самодостаточен и содержит яркий хук, юмор,
+  конфликт, сильную эмоцию, неожиданную ситуацию или понятное действие;
+- chat и loud лишь подтверждают реакцию, но не делают скучный разговор хорошим;
+- если speech пуст, keep=false. Не выдумывай слова и события;
+- score строго: большинство 0–6, 7 — хороший, 8–10 — действительно сильный;
+- engagement 0–10: сила первых секунд + кульминация + желание досмотреть;
+- standalone=true только если клип понятен без пояснений;
+- quote — короткая ДОСЛОВНАЯ цитата из speech, без выдуманного текста;
+- reason — честная причина выбора до 140 символов;
+- title — конкретное русское название до 45 символов по содержанию, не «Смешной момент»;
+- sin=секунды ДО пика (5–15), sout=ПОСЛЕ (10–20), сумма 25–35. Выбирай границы
+  по началу завязки и завершению мысли, а не механически по пику чата.
 
+Верни вердикт по КАЖДОМУ i без пропусков. Отвечай ТОЛЬКО JSON:
+{{"verdicts":[{{"i":0,"cat":"{cats}","keep":true,"score":8,"engagement":8,
+"standalone":true,"sin":10,"sout":20,"title":"...","tags":["..."],
+"quote":"...","reason":"..."}}],"extra":[]}}
+
+{body}"""
+
+PROMPT_RERANK = """Ты шеф-редактор Shorts/TikTok. Сравни финалистов ОДНОГО стрима
+«{title}» канала {channel} и упорядочи их от лучшего к худшему.
+Для каждого есть распознанная речь, оценка и технические сигналы. Сравнивай:
+крючок в первые секунды, самодостаточность, юмор/конфликт/эмоцию, кульминацию,
+развязку и желание досмотреть. Штрафуй рутину, обрывки и моменты, где интересен
+только чат. Не выдумывай содержимое. Верни ВСЕ индексы ровно один раз, только JSON:
+{{"order":[2,0,1]}}
+
+ФИНАЛИСТЫ:
 {body}"""
 
 PROMPT_VISION = """Ты редактор нарезок стримов. Вот РАСКАДРОВКА ВСЕГО стрима
@@ -376,8 +395,33 @@ def _build_body(windows: list, stream_map: list, max_map_rows: int = 320) -> str
         msgs = [re.sub(r"\s+", " ", str(m))[:70] for m in (w.get("top") or [])[:6]]
         lines.append(json.dumps({"i": i, "t": int(w.get("t") or 0),
                                  "score": round(float(w.get("score") or 0), 1),
-                                 "chat": msgs}, ensure_ascii=False))
+                                 "chat": msgs,
+                                 "speech": str(w.get("transcript") or "")[:2400]}, ensure_ascii=False))
     return "\n".join(lines)
+
+def _feedback_context(channel: str) -> str:
+    """Примеры «топ/скучно» от редактора для следующего AI-отбора."""
+    try:
+        data = json.load(open("feedback.json", encoding="utf-8"))
+        items = data.get("items") if isinstance(data, dict) else []
+        ch = re.sub(r"[^a-z0-9_]", "", (channel or "").lower())
+        own = [x for x in items or [] if ch and ch in re.sub(
+            r"[^a-z0-9_]", "", str(x.get("channel") or "").lower())]
+        if not own:
+            return ""
+        pos = [x for x in own if float(x.get("v") or 0) > 0][-4:]
+        neg = [x for x in own if float(x.get("v") or 0) < 0][-6:]
+        lines = ["ОЦЕНКИ ГЛАВНОГО РЕДАКТОРА (учиться, не копировать):"]
+        for label, group in (("ИНТЕРЕСНО", pos), ("СКУЧНО", neg)):
+            for x in group:
+                text = str(x.get("title") or x.get("caption") or "")[:150]
+                reason = str(x.get("reason") or "")[:100]
+                if text:
+                    lines.append(f"- {label}: {text}" + (f" — {reason}" if reason else ""))
+        return "\n".join(lines) + "\n" if len(lines) > 1 else ""
+    except Exception:
+        return ""
+
 
 # ---------- вызовы LLM ----------
 
@@ -394,7 +438,8 @@ def _ask_gemini(url: str, key: str, body: str, channel: str, title: str,
     r = requests.post(f"{url}?key={key}", timeout=_TIMEOUT,
                       headers={"Content-Type": "application/json"}, json={
         "contents": [{"parts": parts}],
-        "generationConfig": {"temperature": 0.3, "maxOutputTokens": 2400}})
+        "generationConfig": {"temperature": 0.2, "maxOutputTokens": 6000,
+                             "responseMimeType": "application/json"}})
     if r.status_code >= 400:
         raise RuntimeError(f"HTTP {r.status_code}: {r.text[:200]}")
     cparts = r.json()["candidates"][0]["content"]["parts"]
@@ -421,7 +466,7 @@ def _ask_openai_style(url: str, model: str, key: str, body: str,
     for mdl in (aliases or [model]):
         try:
             r = requests.post(url, timeout=_TIMEOUT, headers=headers, json={
-                "model": mdl, "temperature": 0.3, "max_tokens": 2400,
+                "model": mdl, "temperature": 0.2, "max_tokens": 6000,
                 "messages": messages})
         except Exception as e:
             last_err = f"{e}"
@@ -466,6 +511,8 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
     global LAST_ENGINE
     LAST_ENGINE = None
     wins = [w for w in windows if (w.get("t") or 0) >= 0]
+    if AI_REQUIRE_TRANSCRIPT:
+        wins = [w for w in wins if str(w.get("transcript") or "").strip()]
     wins.sort(key=lambda w: -(w.get("score") or 0))
     wins = wins[:30]                       # лимит промпта
     result = _heuristic(wins)
@@ -475,7 +522,7 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
         max_rows = 160 if p["name"] == "pollinations" else 320
         body = PROMPT.format(title=title or "стрим", channel=channel,
                              cats=", ".join(CATS),
-                             body=_build_body(wins, stream_map or [], max_rows))
+                             body=_feedback_context(channel) + _build_body(wins, stream_map or [], max_rows))
         raw = None
         for attempt in (1, 2):
             try:
@@ -504,7 +551,7 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
         # слабое покрытие: модель оценила меньше половины кандидатов —
         # вердикт неполный, остальное добирала бы эвристика (в продакшене
         # Pollinations дал 3/26) -> пробуем следующего провайдера
-        if len(got) * 2 < len(wins):
+        if len(got) * 5 < len(wins) * 4:
             print(f"ai[{p['name']}]: покрытие {len(got)}/{len(wins)} кандидатов "
                   f"— слабо, пробую следующего провайдера")
             continue
@@ -527,6 +574,11 @@ def rank_moments(windows: list, channel: str = "", title: str = "",
                 base["keep"] = bool(x["keep"])
             try:
                 base["score10"] = max(0, min(10, int(float(x.get("score", 0)))))
+                base["reviewed"] = True
+                base["engagement"] = _clamp(x.get("engagement"), 0, 10, 0)
+                base["standalone"] = bool(x.get("standalone", True))
+                base["reason"] = str(x.get("reason") or "")[:180]
+                base["quote"] = str(x.get("quote") or "")[:240]
             except Exception:
                 pass
         extras = _norm_extras(extras, wins)
@@ -580,19 +632,61 @@ def vision_review(sheet_paths: list, tile_paths: list, cands: list,
     print("vision: ни один провайдер не смог — остаётся текстовый вердикт")
     return None
 
+def rerank_finalists(moments: list, channel: str = "", title: str = "") -> list:
+    """Сравнивает лучших кандидатов между собой, а не по абсолютным оценкам."""
+    global LAST_RERANK_ENGINE
+    LAST_RERANK_ENGINE = None
+    finalists = [m for m in moments if m.get("ai_reviewed") and m.get("ai_keep")
+                 and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE]
+    finalists.sort(key=lambda m: -float(m.get("ai_score10") or 0))
+    finalists = finalists[:12]
+    if len(finalists) < 2:
+        return moments
+    body = "\n".join(json.dumps({
+        "i": i, "t": int(m.get("t") or 0), "score": m.get("ai_score10"),
+        "engagement": m.get("ai_engagement", 0),
+        "speech": str(m.get("ai_transcript") or "")[:1800]
+    }, ensure_ascii=False) for i, m in enumerate(finalists))
+    prompt = PROMPT_RERANK.format(title=title or "стрим", channel=channel, body=body)
+    for p in _providers():
+        raw = None
+        try:
+            if p["kind"] == "gemini":
+                raw = _ask_gemini(p["url"], p["key"], prompt, channel, title)
+            else:
+                raw = _ask_openai_style(p["url"], p["model"], p["key"], prompt,
+                                        channel, title, aliases=p.get("aliases"))
+            mo = re.search(r"\{.*\}", raw or "", re.S)
+            data = json.loads(mo.group(0)) if mo else {}
+            order = data.get("order") or []
+            if sorted(order) != list(range(len(finalists))):
+                raise ValueError(f"неверный порядок: {order}")
+            for pos, idx in enumerate(order, 1):
+                finalists[int(idx)]["ai_rerank_position"] = pos
+            LAST_RERANK_ENGINE = p["name"]
+            if p.get("key"):
+                budget_spend(1)
+            print(f"rerank[{p['name']}]: сравнил {len(finalists)} финалистов")
+            break
+        except Exception as e:
+            print(f"rerank[{p['name']}]: {str(e)[:140]} -> следующий")
+    return sorted(moments, key=lambda m: (
+        int(m.get("ai_rerank_position") or 999),
+        -float(m.get("ai_score10") or 0)))
+
+
 # ---------- применение вердикта ----------
 
 def apply_to_moments(moments: list, ranked: list) -> list:
     """Прикладывает вердикт нейросети к моментам: скучное выкидываем, яркое
     усиливаем, прикладываем cat/title/tags + флаги ai_keep/ai_score10 для
     строгого режима."""
-    ranked = sorted(ranked, key=lambda r: -(r.get("score10") or 0))
     used = set()
-    for m in moments:
+    for m in sorted(moments, key=lambda x: float(x.get("t") or 0)):
         m.setdefault("ai_cat", "")
         m.setdefault("ai_title", "")
         m.setdefault("ai_tags", [])
-        best, best_dt = None, 91.0
+        best, best_dt = None, 46.0
         for r in ranked:
             if id(r) in used:
                 continue
@@ -606,8 +700,14 @@ def apply_to_moments(moments: list, ranked: list) -> list:
             m["ai_cat"] = best["cat"]
         m["ai_title"] = (best.get("title") or m["ai_title"]).strip()
         m["ai_tags"] = best.get("tags") or m["ai_tags"]
-        m["ai_score10"] = float(best.get("score10") or 5)
-        m["ai_keep"] = bool(best.get("keep", True))
+        m["ai_score10"] = float(best.get("score10") or 0)
+        m["ai_keep"] = bool(best.get("keep", False))
+        m["ai_reviewed"] = bool(best.get("reviewed", False))
+        m["ai_transcript"] = str(best.get("transcript") or "")
+        m["ai_engagement"] = float(best.get("engagement") or 0)
+        m["ai_standalone"] = bool(best.get("standalone", True))
+        m["ai_reason"] = str(best.get("reason") or "")
+        m["ai_quote"] = str(best.get("quote") or "")
         # логические границы клипа от нейросети (сек до пика / сек после)
         if best.get("sin") is not None:
             m["ai_sin"] = _clamp(best["sin"], 5, 15, 12.0)
