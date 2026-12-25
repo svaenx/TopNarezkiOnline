@@ -17,12 +17,12 @@ import sys
 from audio_analyzer import (volume_curve, find_volume_spikes, score_moments,
                             pick_clips, transcribe_clip_words)
 from downloader import download_audio, live_url, latest_twitch_vods
-from cutter import cut_clips
+from cutter import cut_clips, align_clips_to_paths
 from config import (CLIP_AFTER_SEC, MIN_VIEWERS,
                     SUBTITLES, SUBS_STYLE, SUBS_FONTSIZE, SUBS_CENSOR, TELEGRAM_SEND,
                     PROFANITY,
                     AI_STRICT, AI_MIN_SCORE, AI_MAX_CLIPS, AI_VISION,
-                    AI_FRAME_STEP_SEC, AI_CANDIDATES)
+                    AI_FRAME_STEP_SEC, AI_CANDIDATES, AI_RERANK)
 
 def is_twitch(url: str) -> bool:
     return "twitch.tv" in url
@@ -276,14 +276,29 @@ def apply_ai(moments: list, wins: list, login: str, title: str,
                                 "ai_score10": float(x.get("score10") or 5),
                                 **({"ai_sin": float(x["sin"])} if x.get("sin") else {}),
                                 **({"ai_sout": float(x["sout"])} if x.get("sout") else {}),
-                                "ai_keep": True})
+                                "ai_keep": True, "ai_reviewed": False})
+        for m in moments:
+            if m.get("ai_reviewed"):
+                m["ai_engine"] = ai_rank.LAST_ENGINE
         moments = sorted(moments, key=lambda m: -float(m.get("score", 0)))
         print(f"Нейро-фильтр: {n_before} -> {len(moments)} моментов "
               f"(движок: {ai_rank.LAST_ENGINE or 'эвристика'}; категории: "
               + ", ".join(sorted({m.get('ai_cat', '') for m in moments if m.get('ai_cat')})) + ")")
     except Exception as e:
         print(f"ai: пропущен ({e})")
-        return moments, False
+        return ([], False) if AI_STRICT else (moments, False)
+
+    if AI_STRICT and not ai_ok:
+        print("AI-вердикт недоступен — аварийная публикация по эвристике ЗАПРЕЩЕНА")
+        return [], False
+    if AI_STRICT and AI_RERANK:
+        moments = ai_rank.rerank_finalists(moments, login, title)
+        finalists_n = sum(1 for m in moments if m.get("ai_reviewed")
+                          and m.get("ai_keep")
+                          and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE)
+        if finalists_n >= 2 and not ai_rank.LAST_RERANK_ENGINE:
+            print("Сравнительный rerank недоступен — обработку повторим позже")
+            return [], False
 
     # --- нейросеть смотрит КАДРЫ (если провайдер умеет зрение и кадры есть) ---
     if ai_ok and AI_VISION and ranked and frames and frames[1]:
@@ -296,10 +311,10 @@ def apply_ai(moments: list, wins: list, login: str, title: str,
             idx = sv.overview_grid(times, ov_step)
             sheets = sv.make_sheets(fdir, [times[k] for k in idx],
                                     files=[f"f{k + 1:06d}.jpg" for k in idx])[:8]
-            cand = [m for m in moments][:AI_CANDIDATES]
+            cand = [m for m in moments][:min(AI_CANDIDATES, 6)]
             tiles = sv.frames_near(fdir, times,
                                    [float(m["t"]) for m in cand],
-                                   os.path.join("work", "frames_cand"))[:12]
+                                   os.path.join("work", "frames_cand"), per_moment=2)[:12]
             vres = ai_rank.vision_review(
                 sheets, tiles,
                 [{"i": i, "t": float(m["t"]), "cat": m.get("ai_cat") or "",
@@ -332,9 +347,13 @@ def apply_ai(moments: list, wins: list, login: str, title: str,
     # --- СТРОГО: режем ТОЛЬКО лучшие моменты по мнению нейросети ---
     if ai_ok and AI_STRICT:
         strict = [m for m in moments
-                  if m.get("ai_keep") and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE]
+                  if m.get("ai_reviewed") and m.get("ai_keep")
+                  and float(m.get("ai_score10") or 0) >= AI_MIN_SCORE
+                  and float(m.get("ai_engagement") or 0) >= 6
+                  and m.get("ai_standalone", True)]
         if strict:
-            strict.sort(key=lambda m: -(float(m.get("ai_score10") or 0)))
+            strict.sort(key=lambda m: (int(m.get("ai_rerank_position") or 999),
+                                       -float(m.get("ai_score10") or 0)))
             strict = strict[:AI_MAX_CLIPS]
             print(f"Вердикт нейросети: режу ТОЛЬКО {len(strict)} лучших "
                   f"(порог {AI_MIN_SCORE}/10, кандидатов было {len(moments)})")
@@ -415,9 +434,18 @@ def process_twitch_vod(url: str):
     print(f"Карта стрима для нейросети: {len(smap)} минут "
           f"(стрим ~{int(dur or len(rms)) // 60} мин)")
     wins = build_windows(hspikes, moments, marks)
+    from audio_analyzer import transcribe_candidate_windows
+    wins = transcribe_candidate_windows(pcm_path, wins)
     frames = (fdir, times, dur or float(len(rms))) if times else None
     moments, ai_ok = apply_ai(moments, wins, login, title,
                               stream_map=smap, frames=frames)
+    if AI_STRICT and not ai_ok:
+        # Временный сбой провайдера НЕ должен навсегда отправлять VOD в done.
+        # Если речи для анализа нет — это обоснованные «нет кандидатов», а не сбой.
+        if any(str(w.get("transcript") or "").strip() for w in wins):
+            print("VOD останется в очереди и будет обработан после восстановления AI")
+            return None
+        return url
     shutil.rmtree(fdir, ignore_errors=True)
     _stage("вердикт нейросети")
 
@@ -426,6 +454,7 @@ def process_twitch_vod(url: str):
     if not clips:
         return url   # обработан, просто без ярких моментов
     paths = cut_clips(url, clips)
+    clips = align_clips_to_paths(paths, clips)
     _stage("нарезка")
     if paths:
         try:
@@ -473,7 +502,8 @@ def publish_site(paths: list, clips: list, words: list, vid: str | None,
     except Exception as e:
         print(f"Публикация на сайт пропущена: {e}")
 
-def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) -> int:
+def process_live_tail(login: str, title: str, from_sec: float, to_sec: float,
+                      stream_started_ts: float | None = None, return_state: bool = False):
     """БЫСТРЫЙ ЦИКЛ: последние минуты ПРЯМОГО эфира -> готовые клипы.
 
     from_sec/to_sec — окно в секундах ОТ НАЧАЛА СТРИМА (elapsed). Хвост
@@ -486,16 +516,22 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
     import live as _live
     from audio_analyzer import volume_curve, find_volume_spikes, score_moments
     from cutter import cut_file_clips
-    from config import TAIL_MAX_CLIPS
+    from config import TAIL_MAX_CLIPS, LIVE_TAIL_MIN
+
+    live_state = {"end": float(from_sec), "wall": __import__("time").time()}
+    def done(n):
+        return (n, live_state) if return_state else n
 
     print(f"=== Хвост эфира {login}: {int(from_sec) // 60}:{int(from_sec) % 60:02d}"
           f"-{int(to_sec) // 60}:{int(to_sec) % 60:02d} от начала стрима ===")
     # HLS-история Twitch зажата до live-edge (~6 c) — «назад» не докачать,
     # поэтому пишем вперёд to_sec-from_sec секунд; конец файла = to_sec,
     # маркеры зрителей и дедуп-логика мапятся без изменений.
-    path = _live.record_edge(login, max(90.0, float(to_sec) - float(from_sec)))
+    path, record_wall_start = _live.record_edge(
+        login, max(90.0, float(LIVE_TAIL_MIN) * 60.0,
+                         float(to_sec) - float(from_sec)), return_meta=True)
     if not path:
-        return 0
+        return done(0)
     try:
         from vertical import _probe
         _w, _h, dur = _probe(path)
@@ -503,9 +539,14 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
         dur = 0.0
     if dur < 90:
         print(f"Хвост слишком короткий ({dur:.0f} c) — пропускаю")
-        return 0
-    file_offset = max(0.0, float(to_sec) - dur)      # файл покрывает эфир с file_offset
-    start_rel = max(0.0, float(from_sec) - file_offset)  # свежая часть внутри файла
+        return done(0)
+    # Фактическое начало записи, а не заранее планируемый edge: иначе карточки
+    # и метки live-клипов смещались примерно на длину всего файла.
+    file_offset = (max(0.0, float(record_wall_start) - float(stream_started_ts))
+                   if stream_started_ts else max(0.0, float(to_sec) - dur))
+    live_state["end"] = file_offset + dur
+    live_state["wall"] = float(record_wall_start) + dur
+    start_rel = max(0.0, float(from_sec) - file_offset)  # пропуск перекрытия
     print(f"хвост: {dur:.0f} c файла, покрывает эфир с "
           f"{int(file_offset) // 60}:{int(file_offset) % 60:02d}")
 
@@ -517,7 +558,7 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
                         "-f", "s16le", "-y", pcm], check=True, timeout=300)
     except Exception as e:
         print(f"звук хвоста: {e}")
-        return 0
+        return done(0)
     rms = volume_curve(pcm)
     spikes = find_volume_spikes(rms)
     print(f"Крики/всплески громкости: {len(spikes)}")
@@ -543,7 +584,7 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
         print(f"метки зрителей: {e}")
     if not moments:
         print("Хвост без ярких моментов — не нарезаем")
-        return 0
+        return done(0)
 
     # нейросеть смотрит кадры хвоста
     frames = None
@@ -557,19 +598,22 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
     except Exception as e:
         print(f"кадры хвоста: {e}")
     wins = build_windows([], moments, marks)
+    from audio_analyzer import transcribe_candidate_windows
+    wins = transcribe_candidate_windows(pcm, wins)
     moments, _ai_ok = apply_ai(moments, wins, login, title,
                                stream_map=[], frames=frames)
     shutil.rmtree(fdir, ignore_errors=True)
     if not moments:
-        return 0
+        return done(0)
 
     clips = pick_clips(moments, rms=rms)[:TAIL_MAX_CLIPS]
     print(f"Моментов отобрано из хвоста: {len(clips)}")
     if not clips:
-        return 0
+        return done(0)
     paths = cut_file_clips(path, clips)
+    clips = align_clips_to_paths(paths, clips)
     if not paths:
-        return 0
+        return done(0)
     try:
         from vertical import verticalize
         paths = verticalize(paths, login,
@@ -590,7 +634,7 @@ def process_live_tail(login: str, title: str, from_sec: float, to_sec: float) ->
         c["end"] = file_offset + float(c["end"])
     publish_site(paths, clips, words, None, "", login, title)
     send_clips(paths)
-    return len(paths)
+    return done(len(paths))
 
 
 def _tail_now(url: str) -> int:
@@ -626,7 +670,8 @@ def _tail_now(url: str) -> int:
     if edge - start < 150:
         print("Эфир только начался — хвост подождёт следующего прогона")
         return 0
-    return process_live_tail(login, str(st.get("title") or ""), start, edge)
+    return process_live_tail(login, str(st.get("title") or ""), start, edge,
+                             stream_started_ts=ts)
 
 
 def process_twitch_channel(url: str, skip_vods: tuple = ()):
