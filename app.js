@@ -871,7 +871,9 @@
                        channel: clip.channel || clip.display || "",
                        title: clip.title || "", caption: clip.caption || "",
                        reason: (clip.ai && clip.ai.reason) || "", ts: Date.now(),
-                       pendingSync: ghConfigured() };
+                       // Даже без токена оценка ждёт синхронизации: после подключения
+                       // GitHub ghSave() и обычный flush отправят её автоматически.
+                       pendingSync: true };
       saveFb(all);
       if (ghConfigured()) {
         syncFeedback(String(clip.id)).then(function () {
@@ -1739,13 +1741,19 @@
     });
   }
 
+  var ghFeedbackFlushBusy = false;
+
   function flushPendingFeedback() {
-    if (!ghConfigured()) return;
+    if (!ghConfigured() || ghFeedbackFlushBusy) return;
     var all = loadFb();
-    Object.keys(all).forEach(function (id) {
-      if (!all[id].pendingSync) return;
-      syncFeedback(id, true).catch(function () { /* останется pendingSync */ });
-    });
+    var ids = Object.keys(all).filter(function (id) { return !!all[id].pendingSync; });
+    if (!ids.length) return;
+    ghFeedbackFlushBusy = true;
+    // Один flush не наслаивается на другой; внутри записи всё равно идут
+    // последовательно через ghFeedbackQueue.
+    Promise.all(ids.map(function (id) {
+      return syncFeedback(id, true).catch(function () { /* останется pendingSync */ });
+    })).then(function () { ghFeedbackFlushBusy = false; });
   }
 
   window.addEventListener("online", flushPendingFeedback);
@@ -1761,8 +1769,19 @@
       var data = { version: 1, items: [] };
       try { if (j.content) data = JSON.parse(b64decodeUtf8(j.content)); } catch (_) {}
       var items = Array.isArray(data.items) ? data.items : [];
+      var incoming = Object.assign({ id: id }, item);
+      var remote = null;
+      for (var ri = 0; ri < items.length; ri++) {
+        if (String(items[ri] && items[ri].id) === id) { remote = items[ri]; break; }
+      }
+      // Очередь сериализует лишь ЭТУ вкладку. Если другая вкладка/устройство
+      // уже записало более новую оценку того же клипа, старый retry не должен
+      // откатить её после 409/422 (и при обычной досылке старого pending тоже).
+      if (remote && Number(remote.ts || 0) > Number(incoming.ts || 0)) {
+        return { skipped: "newer-remote", item: remote };
+      }
       items = items.filter(function (x) { return String(x.id) !== id; });
-      items.push(Object.assign({ id: id }, item));
+      items.push(incoming);
       data = { version: 1, items: items.slice(-300) };
       var body = { message: "feedback: " + (item.v > 0 ? "интересно " : "скучно ") + id,
                    content: btoa(unescape(encodeURIComponent(JSON.stringify(data, null, 2)))) };
@@ -1973,6 +1992,8 @@
     toast(tok ? "GitHub-режим сохранён" : "GitHub-режим очищен");
     if (!state.server) { setGhPill(false); fetchGhClips(); }
     renderClips();
+    // Оценки, поставленные до ввода токена, не остаются только на устройстве.
+    flushPendingFeedback();
   }
 
   // --- панель «Загруженное» -----------------------------------------------------------
@@ -2418,11 +2439,13 @@
 
   el.btnPushOn.addEventListener("click", enablePush);
   el.btnPushOff.addEventListener("click", disablePush);
-  navigator.serviceWorker.ready.then(function (reg) {
-    return reg.pushManager.getSubscription();
-  }).then(function (sub) {
-    if (sub) pushSay("Пуши включены на этом устройстве", true);
-  }).catch(function () {});
+  if ("serviceWorker" in navigator && navigator.serviceWorker) {
+    navigator.serviceWorker.ready.then(function (reg) {
+      return reg.pushManager.getSubscription();
+    }).then(function (sub) {
+      if (sub) pushSay("Пуши включены на этом устройстве", true);
+    }).catch(function () {});
+  }
   el.modalBackdrop.addEventListener("click", closeSettings);
   el.btnSave.addEventListener("click", function () {
     var v = normalizeServer(el.inpServer.value);
@@ -2515,6 +2538,9 @@
                token: lsGet(LS_GH_TOKEN, "") };
   state.chFilter = String(lsGet(LS_CHFILTER, "") || "");
   flushPendingFeedback();
+  // online не срабатывает при временном HTTP 500/повторном 409 — поэтому есть
+  // и периодический retry, пока страница открыта. Busy-флаг исключает наложения.
+  setInterval(flushPendingFeedback, 45000);
   loadDownloaded();
   updateBadge();
   setOnline(false);
