@@ -33,10 +33,21 @@ def cut_file_clips(video_path: str, clips: list[dict], out_dir: str = "clips",
                                capture_output=True, text=True, timeout=300)
         if r.returncode == 0 and os.path.getsize(out) > 100_000:
             print(f"OK: {out}")
+            c["_path"] = out
             paths.append(out)
         else:
             print(f"FAIL фрагмента {i}: {r.stderr[-300:]}")
     return paths
+
+def align_clips_to_paths(paths: list[str], clips: list[dict]) -> list[dict]:
+    """Возвращает кандидатов строго в порядке успешно созданных файлов.
+
+    Без этого после сбоя первого скачивания второй клип получал субтитры и
+    карточку первого из-за zip(paths, clips) в последующих этапах.
+    """
+    by_path = {c.get("_path"): c for c in clips if c.get("_path")}
+    return [by_path[p] for p in paths if p in by_path]
+
 
 def cut_clips(vod_url: str, clips: list[dict], out_dir: str = "clips") -> list[str]:
     os.makedirs(out_dir, exist_ok=True)
@@ -53,6 +64,7 @@ def cut_clips(vod_url: str, clips: list[dict], out_dir: str = "clips") -> list[s
         r = ytdlp(args, timeout=int(min(3300, max(1800, (c["end"] - c["start"]) * 6))))
         if os.path.exists(out) and os.path.getsize(out) > 100_000:
             print(f"OK: {out} ({os.path.getsize(out)//1024} KB)")
+            c["_path"] = out
             paths.append(out)
         else:
             print(f"FAIL фрагмента {i}: {r.stderr[-400:]}")
