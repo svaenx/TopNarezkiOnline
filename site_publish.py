@@ -196,7 +196,17 @@ def build_clip_entry(path: str, clip: dict, words: list, channel: str,
         "display": display,
         "platform": "twitch",
         "title": card_title[:80],
-        "score": float(clip.get("score", 0)),
+        "score": (round(float(clip["ai_score10"]) * 10, 1)
+                  if clip.get("ai_score10") is not None else float(clip.get("score", 0))),
+        "raw_score": float(clip.get("score", 0)),
+        "ai": {
+            "engine": str(clip.get("ai_engine") or ""),
+            "score": float(clip.get("ai_score10") or 0),
+            "engagement": float(clip.get("ai_engagement") or 0),
+            "reason": str(clip.get("ai_reason") or ""),
+            "quote": str(clip.get("ai_quote") or ""),
+            "reviewed": bool(clip.get("ai_reviewed")),
+        },
         "hashtags": tags,
         "caption": make_caption(cues, display),
         "src": "",
@@ -246,10 +256,12 @@ def filter_feed_by_list(data: dict) -> dict:
         if s:
             allowed.add(s)
     clips = data.get("clips", [])
-    kept = [c for c in clips if _feed_login(c) in allowed]
+    kept = [c for c in clips if _feed_login(c) in allowed
+            and ((c.get("ai") or {}).get("reviewed")
+                 or float(c.get("score") or 0) >= 10)]
     dropped = len(clips) - len(kept)
     if dropped:
-        print(f"лента: убрано {dropped} клипов каналов вне списка пользователя")
+        print(f"лента: убрано {dropped} клипов вне списка или без AI/с низким score")
     data["clips"] = kept
     return data
 
